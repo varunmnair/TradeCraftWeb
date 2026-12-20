@@ -40,7 +40,7 @@ import {
   ExpandMore as ExpandMoreIcon,
 } from '@mui/icons-material';
 import { api } from '../api/client';
-import { EntryStrategyFull, SuggestRevisionResponse, VersionItem, EvaluateStrategyResponse } from '../types';
+import { EntryStrategyFull, SuggestRevisionResponse, VersionItem, EvaluateStrategyResponse, OpportunityEvaluation, TradingSuitabilityItem } from '../types';
 import { ResponsiveDialog } from '../components/ResponsiveDialog';
 import { ResponsiveTabs } from '../components/ResponsiveTabs';
 import { ResponsiveToolbar } from '../components/ResponsiveToolbar';
@@ -86,6 +86,11 @@ export default function StrategyDetailPage() {
   const [evaluating, setEvaluating] = useState(false);
   const [evaluateResult, setEvaluateResult] = useState<EvaluateStrategyResponse | null>(null);
 
+  // Phase 4 opportunity lifecycle
+  const [oppEval, setOppEval] = useState<OpportunityEvaluation | null>(null);
+  const [oppEvalLoading, setOppEvalLoading] = useState(false);
+  const [suitability, setSuitability] = useState<TradingSuitabilityItem | null>(null);
+
   // Revision modal state
   const [revisionModalOpen, setRevisionModalOpen] = useState(false);
   const [revisionLoading, setRevisionLoading] = useState(false);
@@ -108,6 +113,7 @@ export default function StrategyDetailPage() {
   useEffect(() => {
     if (symbol) {
       fetchStrategy();
+      void fetchOpportunityContext();
     }
   }, [symbol]);
 
@@ -142,6 +148,32 @@ export default function StrategyDetailPage() {
       setVersionsError(err instanceof Error ? err.message : 'Failed to load version history');
     } finally {
       setVersionsLoading(false);
+    }
+  };
+
+  const fetchOpportunityContext = async () => {
+    if (!symbol) return;
+    const sym = decodeURIComponent(symbol);
+    try {
+      const suitsResp = await api.getTradingSuitability(sym);
+      const suits = suitsResp?.results || [];
+      const swing = suits.find((s: any) => String(s.trading_type).toUpperCase() === 'SWING') || suits[0] || null;
+      setSuitability(swing as any);
+    } catch { /* best effort */ }
+  };
+
+  const handleEvaluateOpportunity = async () => {
+    if (!symbol) return;
+    setOppEvalLoading(true);
+    try {
+      const sessionId = localStorage.getItem('session_id') || '';
+      if (!sessionId) throw new Error('No active session');
+      const res = await api.evaluateOpportunity(sessionId, decodeURIComponent(symbol), 'SWING');
+      setOppEval(res);
+    } catch (e) {
+      setOppEval(null);
+    } finally {
+      setOppEvalLoading(false);
     }
   };
 
@@ -406,6 +438,56 @@ export default function StrategyDetailPage() {
             {evaluateResult.reason}
           </Alert>
         )}
+      </Paper>
+
+      {/* Phase 4: Lifecycle & Opportunity */}
+      <Paper sx={{ p: 3, mb: 3 }}>
+        <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1, flexWrap: 'wrap', mb: 1 }}>
+          <Typography variant="h6">Lifecycle &amp; Opportunity</Typography>
+          <Button size="small" variant="outlined" onClick={() => void handleEvaluateOpportunity()} disabled={oppEvalLoading}>
+            {oppEvalLoading ? 'Evaluating...' : 'Evaluate Opportunity'}
+          </Button>
+        </Box>
+        <Box sx={{ display: 'grid', gridTemplateColumns: { xs: '1fr', sm: 'repeat(auto-fill, minmax(200px, 1fr))' }, gap: 2 }}>
+          <Box>
+            <Typography variant="body2" color="text.secondary">Opportunity State</Typography>
+            <Chip size="small" sx={{ mt: 0.5 }} label={(strategy as any).opportunity_state || 'ACTIVE'} color={((strategy as any).opportunity_state || 'ACTIVE') === 'ACTIVE' ? 'success' : 'default'} />
+          </Box>
+          <Box>
+            <Typography variant="body2" color="text.secondary">Review Due</Typography>
+            <Chip size="small" sx={{ mt: 0.5 }} label={(strategy as any).review_due ? 'Due' : 'OK'} color={(strategy as any).review_due ? 'warning' : 'default'} variant={(strategy as any).review_due ? 'filled' : 'outlined'} />
+          </Box>
+          <Box>
+            <Typography variant="body2" color="text.secondary">Trading Suitability (SWING)</Typography>
+            <Typography variant="body1">{suitability ? String((suitability as any).status || (suitability as any).suitability_status || 'UNKNOWN').replace(/_/g, ' ') : 'Not Evaluated'}</Typography>
+          </Box>
+          <Box>
+            <Typography variant="body2" color="text.secondary">Opportunity Score</Typography>
+            <Typography variant="body1">{oppEval?.opportunity_score != null ? `${oppEval.opportunity_score.toFixed(1)} (${oppEval.score_status})` : (oppEval?.score_status || 'Not Evaluated')}</Typography>
+          </Box>
+          <Box>
+            <Typography variant="body2" color="text.secondary">Entry Readiness</Typography>
+            <Chip size="small" sx={{ mt: 0.5 }} label={(oppEval?.entry_readiness || 'NOT_EVALUATED').replace(/_/g, ' ')} color={oppEval?.entry_readiness === 'READY' ? 'success' : oppEval?.entry_readiness === 'WATCH' ? 'warning' : oppEval?.entry_readiness === 'NOT_READY' ? 'error' : 'default'} variant="outlined" />
+          </Box>
+          <Box>
+            <Typography variant="body2" color="text.secondary">Last Reviewed</Typography>
+            <Typography variant="body1">{(strategy as any).last_reviewed_at ? new Date((strategy as any).last_reviewed_at).toLocaleDateString() : '-'}</Typography>
+          </Box>
+        </Box>
+        {oppEval?.reasons?.length ? (
+          <Box sx={{ mt: 2 }}>
+            <Typography variant="body2" color="text.secondary" gutterBottom>Evaluation Reasons</Typography>
+            {(oppEval.reasons || []).slice(0, 8).map((r, i) => <Typography key={i} variant="body2">? {r}</Typography>)}
+          </Box>
+        ) : null}
+        <Box sx={{ mt: 2 }}>
+          <Typography variant="body2" color="text.secondary" gutterBottom>Lifecycle History</Typography>
+          <Typography variant="body2">Created: {strategy.created_at ? new Date(strategy.created_at).toLocaleString() : '-'}</Typography>
+          <Typography variant="body2">Activated: {(strategy as any).activated_at ? new Date((strategy as any).activated_at).toLocaleString() : '-'}</Typography>
+          <Typography variant="body2">Banked: {(strategy as any).banked_at ? new Date((strategy as any).banked_at).toLocaleString() : '-'}</Typography>
+          <Typography variant="body2">Last Reviewed: {(strategy as any).last_reviewed_at ? new Date((strategy as any).last_reviewed_at).toLocaleString() : '-'}</Typography>
+          <Typography variant="body2">State Changed: {(strategy as any).state_changed_at ? new Date((strategy as any).state_changed_at).toLocaleString() : '-'}{(strategy as any).state_reason ? ` (${(strategy as any).state_reason})` : ''}</Typography>
+        </Box>
       </Paper>
 
       {/* Dynamic Averaging Intelligence Panel */}

@@ -44,129 +44,155 @@ function cloneConfig(config: UiPageConfig): UiPageConfig {
   return JSON.parse(JSON.stringify(config)) as UiPageConfig;
 }
 
-function normalizeConfig(config: UiPageConfig): UiPageConfig {
-  const next = cloneConfig(config);
-  next.columns = [...next.columns]
-    .sort((a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id.localeCompare(b.id))
-    .map((c, idx) => ({ ...c, position: idx, visible: c.required ? true : c.visible }));
-  const allowed = Array.from(new Set(next.allowedPageSizes.filter((s): s is 25 | 50 | 100 => PAGE_SIZE_OPTIONS.includes(s as 25 | 50 | 100)))).sort((a, b) => a - b);
-  next.allowedPageSizes = allowed.length ? allowed : [25, 50, 100];
-  if (!next.allowedPageSizes.includes(next.defaultPageSize)) next.defaultPageSize = next.allowedPageSizes[0];
-  const ids = new Set(next.columns.map((c) => c.id));
-  next.mobilePrimaryFields = next.mobilePrimaryFields.filter((id, i, arr) => ids.has(id) && arr.indexOf(id) === i);
-  next.mobileDetailFields = next.mobileDetailFields.filter((id, i, arr) => ids.has(id) && arr.indexOf(id) === i && !next.mobilePrimaryFields.includes(id));
-  for (const col of next.columns) {
-    if (col.required && !next.mobilePrimaryFields.includes(col.id) && !next.mobileDetailFields.includes(col.id)) {
-      next.mobilePrimaryFields.unshift(col.id);
-    }
-  }
-  return next;
-}
-
 function configsEqual(a: UiPageConfig | null, b: UiPageConfig | null): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-function toPayload(config: UiPageConfig) {
-  return {
-    pageId: config.pageId,
-    searchEnabled: config.searchEnabled,
-    searchField: config.searchField ?? null,
-    defaultPageSize: config.defaultPageSize,
-    allowedPageSizes: config.allowedPageSizes,
-    density: config.density,
-    selectionEnabled: config.selectionEnabled,
-    defaultSort: config.defaultSort ?? null,
-    mobilePrimaryFields: config.mobilePrimaryFields,
-    mobileDetailFields: config.mobileDetailFields,
-    columns: config.columns.map((c) => ({
-      id: c.id,
-      visible: c.visible,
-      sortable: c.sortable,
-      filterable: c.filterable,
-      position: c.position,
-    })),
-  };
-}
-
 export default function UiConfigTab() {
   const [pages, setPages] = useState<UiConfigPageSummary[]>([]);
-  const [selectedPageId, setSelectedPageId] = useState('');
+  const [selectedConfigId, setSelectedConfigId] = useState('');
   const [config, setConfig] = useState<UiPageConfig | null>(null);
-  const [savedConfig, setSavedConfig] = useState<UiPageConfig | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [original, setOriginal] = useState<UiPageConfig | null>(null);
+  const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [resetOpen, setResetOpen] = useState(false);
-  const [pendingPageId, setPendingPageId] = useState<string | null>(null);
+  const [pendingConfigId, setPendingConfigId] = useState<string | null>(null);
   const [dragId, setDragId] = useState<string | null>(null);
 
-  const dirty = useMemo(() => !configsEqual(config, savedConfig), [config, savedConfig]);
-  const selectedPage = pages.find((p) => p.page_id === selectedPageId);
+  const dirty = useMemo(() => !configsEqual(config, original), [config, original]);
 
-  const loadPages = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await api.getUiConfigPages();
-      setPages(res.pages);
-      if (!selectedPageId && res.pages.length > 0) {
-        setSelectedPageId(res.pages[0].page_id);
-      }
-    } catch (err) {
-      setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Failed to load UI config pages' });
-    } finally {
-      setLoading(false);
+  const selectedPage = useMemo(
+    () => pages.find((p) => p.page_id === selectedConfigId) ?? null,
+    [pages, selectedConfigId],
+  );
+
+  const pageGroups = useMemo(() => {
+    const seen = new Set<string>();
+    const groups: { id: string; label: string }[] = [];
+    for (const p of pages) {
+      const id = p.page_group_id ?? p.page_id;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      groups.push({ id, label: p.page_label ?? p.label });
     }
-  }, [selectedPageId]);
+    return groups;
+  }, [pages]);
+
+  const selectedGroupId = selectedPage?.page_group_id ?? selectedPage?.page_id ?? '';
+
+  const tabsForGroup = useMemo(() => {
+    const inGroup = pages.filter((p) => (p.page_group_id ?? p.page_id) === selectedGroupId);
+    const seen = new Set<string>();
+    const tabs: { id: string; label: string }[] = [];
+    for (const p of inGroup) {
+      const id = p.tab_id ?? 'default';
+      if (seen.has(id)) continue;
+      seen.add(id);
+      tabs.push({ id, label: p.tab_label ?? p.page_label ?? p.label });
+    }
+    return tabs;
+  }, [pages, selectedGroupId]);
+
+  const selectedTabId = selectedPage?.tab_id ?? 'default';
+  const showTabSelector = tabsForGroup.length > 1;
+
+  const tablesForTab = useMemo(() => {
+    return pages.filter(
+      (p) =>
+        (p.page_group_id ?? p.page_id) === selectedGroupId &&
+        (p.tab_id ?? 'default') === selectedTabId,
+    );
+  }, [pages, selectedGroupId, selectedTabId]);
+  const showTableSelector = tablesForTab.length > 1;
+
+  const configTargetLabel = useMemo(() => {
+    if (!selectedPage) return '';
+    const parts = [selectedPage.page_label ?? selectedPage.label];
+    if (showTabSelector && selectedPage.tab_label) parts.push(selectedPage.tab_label);
+    if (showTableSelector && selectedPage.table_label) parts.push(selectedPage.table_label);
+    // For single-table pages keep it simple (page label only).
+    if (!showTabSelector && !showTableSelector) return selectedPage.page_label ?? selectedPage.label;
+    return parts.join(' / ');
+  }, [selectedPage, showTabSelector, showTableSelector]);
 
   const loadConfig = useCallback(async (pageId: string) => {
-    if (!pageId) return;
     setLoading(true);
+    setMessage(null);
     try {
-      const cfg = normalizeConfig(await api.getUiPageConfig(pageId));
-      setConfig(cloneConfig(cfg));
-      setSavedConfig(cloneConfig(cfg));
-      setMessage(null);
+      const data = await api.getUiPageConfig(pageId);
+      setConfig(cloneConfig(data));
+      setOriginal(cloneConfig(data));
     } catch (err) {
-      setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Failed to load page configuration' });
+      setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Failed to load UI configuration' });
+      setConfig(null);
+      setOriginal(null);
     } finally {
       setLoading(false);
     }
   }, []);
 
-  useEffect(() => { void loadPages(); }, [loadPages]);
-  useEffect(() => { if (selectedPageId) void loadConfig(selectedPageId); }, [selectedPageId, loadConfig]);
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        const res = await api.getUiConfigPages();
+        if (!mounted) return;
+        const items = res.pages ?? [];
+        setPages(items);
+        if (items.length > 0) {
+          const first = items[0].page_id;
+          setSelectedConfigId(first);
+          await loadConfig(first);
+        }
+      } catch (err) {
+        if (mounted) setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Failed to load UI config pages' });
+      }
+    })();
+    return () => { mounted = false; };
+  }, [loadConfig]);
 
-  const updateConfig = (updater: (current: UiPageConfig) => UiPageConfig) => {
-    setConfig((current) => (current ? normalizeConfig(updater(cloneConfig(current))) : current));
+  const requestSelectConfig = (nextId: string) => {
+    if (!nextId || nextId === selectedConfigId) return;
+    if (dirty) { setPendingConfigId(nextId); return; }
+    setSelectedConfigId(nextId);
+    void loadConfig(nextId);
   };
 
-  const handlePageChange = (nextPageId: string) => {
-    if (nextPageId === selectedPageId) return;
-    if (dirty) {
-      setPendingPageId(nextPageId);
-      return;
-    }
-    setSelectedPageId(nextPageId);
+  const handleGroupChange = (groupId: string) => {
+    const first = pages.find((p) => (p.page_group_id ?? p.page_id) === groupId);
+    if (first) requestSelectConfig(first.page_id);
+  };
+
+  const handleTabChange = (tabId: string) => {
+    const first = pages.find(
+      (p) => (p.page_group_id ?? p.page_id) === selectedGroupId && (p.tab_id ?? 'default') === tabId,
+    );
+    if (first) requestSelectConfig(first.page_id);
   };
 
   const confirmDiscard = () => {
-    if (pendingPageId) {
-      setSelectedPageId(pendingPageId);
-      setPendingPageId(null);
-    }
+    if (!pendingConfigId) return;
+    const next = pendingConfigId;
+    setPendingConfigId(null);
+    setSelectedConfigId(next);
+    void loadConfig(next);
+  };
+
+  const updateConfig = (updater: (current: UiPageConfig) => UiPageConfig) => {
+    setConfig((current) => (current ? updater(current) : current));
   };
 
   const moveColumn = (columnId: string, direction: -1 | 1) => {
     updateConfig((current) => {
       const cols = [...current.columns].sort((a, b) => a.position - b.position);
-      const index = cols.findIndex((c) => c.id === columnId);
-      const target = index + direction;
-      if (index < 0 || target < 0 || target >= cols.length) return current;
-      const [item] = cols.splice(index, 1);
-      cols.splice(target, 0, item);
-      current.columns = cols.map((c, i) => ({ ...c, position: i }));
-      return current;
+      const idx = cols.findIndex((c) => c.id === columnId);
+      const nextIdx = idx + direction;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= cols.length) return current;
+      const reordered = [...cols];
+      const [moved] = reordered.splice(idx, 1);
+      reordered.splice(nextIdx, 0, moved);
+      return { ...current, columns: reordered.map((c, i) => ({ ...c, position: i })) };
     });
   };
 
@@ -177,25 +203,38 @@ export default function UiConfigTab() {
       const from = cols.findIndex((c) => c.id === dragId);
       const to = cols.findIndex((c) => c.id === targetId);
       if (from < 0 || to < 0) return current;
-      const [item] = cols.splice(from, 1);
-      cols.splice(to, 0, item);
-      current.columns = cols.map((c, i) => ({ ...c, position: i }));
-      return current;
+      const reordered = [...cols];
+      const [moved] = reordered.splice(from, 1);
+      reordered.splice(to, 0, moved);
+      return { ...current, columns: reordered.map((c, i) => ({ ...c, position: i })) };
     });
     setDragId(null);
   };
 
   const handleSave = async () => {
-    if (!config) return;
+    if (!config || !selectedConfigId) return;
     setSaving(true);
     setMessage(null);
     try {
-      const saved = normalizeConfig(await api.saveUiPageConfig(config.pageId, toPayload(config)));
+      const payload = {
+        pageId: selectedConfigId,
+        searchEnabled: config.searchEnabled,
+        searchField: config.searchField ?? null,
+        defaultPageSize: config.defaultPageSize,
+        allowedPageSizes: config.allowedPageSizes,
+        density: config.density,
+        selectionEnabled: config.selectionEnabled,
+        defaultSort: config.defaultSort ?? null,
+        mobilePrimaryFields: config.mobilePrimaryFields,
+        mobileDetailFields: config.mobileDetailFields,
+        columns: [...config.columns]
+          .sort((a, b) => a.position - b.position)
+          .map((c, index) => ({ id: c.id, visible: c.visible, sortable: c.sortable, filterable: c.filterable, position: index })),
+      };
+      const saved = await api.saveUiPageConfig(selectedConfigId, payload);
+      setCachedUiPageConfig(selectedConfigId, saved);
       setConfig(cloneConfig(saved));
-      setSavedConfig(cloneConfig(saved));
-      setCachedUiPageConfig(saved.pageId, saved);
-      invalidateUiPageConfig(saved.pageId);
-      setCachedUiPageConfig(saved.pageId, saved);
+      setOriginal(cloneConfig(saved));
       setMessage({ type: 'success', text: 'Configuration saved.' });
     } catch (err) {
       setMessage({ type: 'error', text: err instanceof Error ? err.message : 'Failed to save configuration' });
@@ -205,16 +244,15 @@ export default function UiConfigTab() {
   };
 
   const handleReset = async () => {
-    if (!config) return;
+    if (!selectedConfigId) return;
     setSaving(true);
     setMessage(null);
     try {
-      const reset = normalizeConfig(await api.resetUiPageConfig(config.pageId));
+      const reset = await api.resetUiPageConfig(selectedConfigId);
+      invalidateUiPageConfig(selectedConfigId);
+      setCachedUiPageConfig(selectedConfigId, reset);
       setConfig(cloneConfig(reset));
-      setSavedConfig(cloneConfig(reset));
-      setCachedUiPageConfig(reset.pageId, reset);
-      invalidateUiPageConfig(reset.pageId);
-      setCachedUiPageConfig(reset.pageId, reset);
+      setOriginal(cloneConfig(reset));
       setResetOpen(false);
       setMessage({ type: 'success', text: 'Configuration reset to defaults.' });
     } catch (err) {
@@ -230,6 +268,7 @@ export default function UiConfigTab() {
 
   const sortedColumns = [...(config?.columns ?? [])].sort((a, b) => a.position - b.position);
   const sortableColumns = sortedColumns.filter((c) => c.sortable);
+  const resetTargetLabel = configTargetLabel || selectedPage?.label || config?.pageId || 'this table';
 
   return (
     <Paper sx={{ p: 3 }}>
@@ -240,23 +279,56 @@ export default function UiConfigTab() {
 
       {message && <Alert severity={message.type} sx={{ mb: 2 }} onClose={() => setMessage(null)}>{message.text}</Alert>}
 
-      <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} sx={{ mb: 3 }}>
-        <FormControl size="small" sx={{ minWidth: 260 }}>
+      <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} sx={{ mb: 2 }} useFlexGap flexWrap="wrap">
+        <FormControl size="small" sx={{ minWidth: 220, flex: { xs: '1 1 100%', md: '0 1 260px' } }}>
           <InputLabel id="ui-config-page-label">Configure Page</InputLabel>
           <Select
             labelId="ui-config-page-label"
             label="Configure Page"
-            value={selectedPageId}
-            onChange={(e) => handlePageChange(String(e.target.value))}
+            value={selectedGroupId}
+            onChange={(e) => handleGroupChange(String(e.target.value))}
           >
-            {pages.map((p) => <MenuItem key={p.page_id} value={p.page_id}>{p.label}</MenuItem>)}
+            {pageGroups.map((p) => <MenuItem key={p.id} value={p.id}>{p.label}</MenuItem>)}
           </Select>
         </FormControl>
+
+        {showTabSelector && (
+          <FormControl size="small" sx={{ minWidth: 220, flex: { xs: '1 1 100%', md: '0 1 260px' } }}>
+            <InputLabel id="ui-config-tab-label">Configure Tab</InputLabel>
+            <Select
+              labelId="ui-config-tab-label"
+              label="Configure Tab"
+              value={selectedTabId}
+              onChange={(e) => handleTabChange(String(e.target.value))}
+            >
+              {tabsForGroup.map((t) => <MenuItem key={t.id} value={t.id}>{t.label}</MenuItem>)}
+            </Select>
+          </FormControl>
+        )}
+
+        {showTableSelector && (
+          <FormControl size="small" sx={{ minWidth: 220, flex: { xs: '1 1 100%', md: '0 1 260px' } }}>
+            <InputLabel id="ui-config-table-label">Configure Table</InputLabel>
+            <Select
+              labelId="ui-config-table-label"
+              label="Configure Table"
+              value={selectedConfigId}
+              onChange={(e) => requestSelectConfig(String(e.target.value))}
+            >
+              {tablesForTab.map((t) => <MenuItem key={t.page_id} value={t.page_id}>{t.table_label ?? t.label}</MenuItem>)}
+            </Select>
+          </FormControl>
+        )}
+
         {dirty && <Alert severity="info" sx={{ py: 0, alignItems: 'center' }}>Unsaved changes</Alert>}
       </Stack>
 
       {config && (
         <>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+            Configuring: <Box component="span" sx={{ fontWeight: 600, color: 'text.primary' }}>{configTargetLabel}</Box>
+          </Typography>
+
           <Typography variant="subtitle1" sx={{ mb: 1 }}>Page Settings</Typography>
           <Stack direction={{ xs: 'column', md: 'row' }} spacing={2} flexWrap="wrap" useFlexGap sx={{ mb: 3 }}>
             <FormControl size="small" sx={{ minWidth: 180 }}>
@@ -469,14 +541,14 @@ export default function UiConfigTab() {
         </>
       )}
 
-      <Dialog open={!!pendingPageId} onClose={() => setPendingPageId(null)}>
-        <DialogTitle>Discard unsaved changes?</DialogTitle>
+      <Dialog open={!!pendingConfigId} onClose={() => setPendingConfigId(null)}>
+        <DialogTitle>Unsaved configuration changes</DialogTitle>
         <DialogContent>
-          <Typography>You have unsaved UI configuration changes. Discard them and switch pages?</Typography>
+          <Typography>You have unsaved configuration changes. Discard them?</Typography>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setPendingPageId(null)}>Cancel</Button>
-          <Button color="warning" variant="contained" onClick={confirmDiscard}>Discard</Button>
+          <Button onClick={() => setPendingConfigId(null)}>Cancel</Button>
+          <Button color="warning" variant="contained" onClick={confirmDiscard}>Discard Changes</Button>
         </DialogActions>
       </Dialog>
 
@@ -484,7 +556,7 @@ export default function UiConfigTab() {
         <DialogTitle>Reset to Defaults</DialogTitle>
         <DialogContent>
           <Typography>
-            This will restore the <strong>{selectedPage?.label ?? config?.pageId}</strong> page configuration to built-in defaults for all users.
+            This will restore <strong>{resetTargetLabel}</strong> to built-in defaults for all users.
           </Typography>
         </DialogContent>
         <DialogActions>

@@ -19,8 +19,10 @@ import {
   Checklist as EntriesIcon,
   Dashboard as HomeIcon,
   Help as HelpIcon,
+  History as TradeHistoryIcon,
   MoreHoriz as MoreIcon,
   ShoppingCart as OrdersIcon,
+  TrendingDown as ExitCandidatesIcon,
   Work as JobsIcon,
 } from '@mui/icons-material';
 import { useAuth } from '../context/AuthContext';
@@ -34,6 +36,7 @@ const primaryItems = [
   { label: 'Home', path: '/dashboard', icon: <HomeIcon /> },
   { label: 'Holdings', path: '/holdings', icon: <HoldingsIcon /> },
   { label: 'Entries', path: '/entry-candidates', icon: <EntriesIcon /> },
+  { label: 'Exits', path: '/exit-candidates', icon: <ExitCandidatesIcon /> },
   { label: 'Orders', path: '/gtt', icon: <OrdersIcon /> },
 ];
 
@@ -129,6 +132,12 @@ export function MobileNavigation({ onHelp }: MobileNavigationProps) {
             <PlanIcon fontSize="small" />
           </ListItemIcon>
           <ListItemText primary="Entry Strategies" />
+        </MenuItem>
+        <MenuItem onClick={() => handleNavigate('/trade-history')}>
+          <ListItemIcon>
+            <TradeHistoryIcon fontSize="small" />
+          </ListItemIcon>
+          <ListItemText primary="Trade History" />
         </MenuItem>
         <MenuItem onClick={() => handleNavigate('/broker-connections')}>
           <ListItemIcon>

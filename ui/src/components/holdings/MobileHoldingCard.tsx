@@ -1,6 +1,7 @@
 import { memo, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { MouseEvent, ReactNode } from 'react';
 import { Box, CardActionArea, Chip, Divider, Tooltip, Typography } from '@mui/material';
+import { InfoOutlined } from '@mui/icons-material';
 import type { HoldingsRow } from '../../types';
 import {
   formatCurrency,
@@ -14,6 +15,11 @@ import {
   getWroiTrendColor,
   NOT_CALCULATED_TOOLTIP,
 } from './holdingDisplay';
+import {
+  holdingHistoryTooltip,
+  symbolHistoryColor,
+  symbolHistoryLabel,
+} from './historyStatus';
 
 export type MobileHoldingRow = HoldingsRow & { id?: string | number; exchange?: string | null };
 
@@ -22,6 +28,7 @@ interface MobileHoldingCardProps {
   trendsPopulated: boolean;
   primaryFields?: string[];
   detailFields?: string[];
+  onOpenTradeHistory?: () => void;
 }
 
 interface DetailRowProps {
@@ -34,7 +41,7 @@ function DetailRow({ label, value, valueColor }: DetailRowProps) {
   return (
     <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 2, py: 0.55, borderBottom: '1px solid', borderColor: 'divider' }}>
       <Typography variant="body2" color="text.secondary" sx={{ flexShrink: 0 }}>{label}</Typography>
-      <Typography variant="body2" sx={{ fontWeight: 600, textAlign: 'right', minWidth: 0, color: valueColor }}>{value}</Typography>
+      <Box sx={{ fontWeight: 600, textAlign: 'right', minWidth: 0, color: valueColor, fontSize: '0.875rem' }}>{value}</Box>
     </Box>
   );
 }
@@ -64,7 +71,13 @@ function BreakDetails({ holding }: { holding: MobileHoldingRow }) {
 const DEFAULT_PRIMARY = ['symbol', 'exit_action', 'last_price', 'profit', 'profit_pct'];
 const DEFAULT_DETAIL = ['exchange', 'quantity', 'average_price', 'invested', 'profit', 'profit_pct', 'weighted_roi', 'wroi_trend', 'profit_per_day', 'age', 'quality', 'exit_score'];
 
-function MobileHoldingCardBase({ holding, trendsPopulated, primaryFields, detailFields }: MobileHoldingCardProps) {
+function MobileHoldingCardBase({
+  holding,
+  trendsPopulated,
+  primaryFields,
+  detailFields,
+  onOpenTradeHistory,
+}: MobileHoldingCardProps) {
   const [expanded, setExpanded] = useState(false);
   const action = holding.exit_action;
   const isBreak = action === 'BREAK';
@@ -72,9 +85,59 @@ function MobileHoldingCardBase({ holding, trendsPopulated, primaryFields, detail
   const trend = holding.wroi_trend;
   const trendValue = !trendsPopulated || !trend || trend === 'NA' ? '-' : trend.replace('_', ' ');
   const trendColor = trendValue === '-' ? 'text.secondary' : getWroiTrendColor(trend);
-  const ageValue = holding.age === null ? (
-    <Tooltip title={getAgeTooltipText(holding) || '-'} arrow><span style={{ color: '#999' }}>-</span></Tooltip>
+  const ageTooltip = getAgeTooltipText(holding) || 'Age is unavailable.';
+  const ageValue = holding.age == null ? (
+    <Tooltip
+      title={`${ageTooltip}${onOpenTradeHistory ? '\nOpen Trade History' : ''}`}
+      arrow
+    >
+      <Box
+        component={onOpenTradeHistory ? 'button' : 'span'}
+        type={onOpenTradeHistory ? 'button' : undefined}
+        onClick={onOpenTradeHistory ? (event: MouseEvent) => {
+          event.stopPropagation();
+          onOpenTradeHistory();
+        } : undefined}
+        aria-label={onOpenTradeHistory ? `${ageTooltip}. Open Trade History.` : ageTooltip}
+        sx={onOpenTradeHistory ? {
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 0.25,
+          p: 0,
+          border: 0,
+          bgcolor: 'transparent',
+          color: 'text.secondary',
+          font: 'inherit',
+          cursor: 'pointer',
+        } : { color: '#999' }}
+      >
+        -
+        {onOpenTradeHistory && <InfoOutlined sx={{ fontSize: 14 }} />}
+      </Box>
+    </Tooltip>
   ) : holding.age;
+  const historyValue = holding.history_status ? (
+    <Tooltip
+      title={<Box component="span" sx={{ whiteSpace: 'pre-line' }}>{holdingHistoryTooltip(holding)}</Box>}
+      arrow
+    >
+      <Chip
+        label={symbolHistoryLabel(holding.history_status)}
+        size="small"
+        color={symbolHistoryColor(holding.history_status)}
+        variant="outlined"
+        onClick={onOpenTradeHistory ? (event: MouseEvent) => {
+          event.stopPropagation();
+          onOpenTradeHistory();
+        } : undefined}
+        aria-label={`History ${symbolHistoryLabel(holding.history_status)}. ${holdingHistoryTooltip(holding)}`}
+      />
+    </Tooltip>
+  ) : (
+    <Tooltip title="Trade history reconciliation is unavailable." arrow>
+      <span style={{ color: '#999' }}>-</span>
+    </Tooltip>
+  );
   const exitScoreStyle = getExitScoreStyle(holding.exit_score);
   const primary = primaryFields && primaryFields.length ? primaryFields : DEFAULT_PRIMARY;
   const detail = detailFields && detailFields.length ? detailFields : DEFAULT_DETAIL;
@@ -110,6 +173,7 @@ function MobileHoldingCardBase({ holding, trendsPopulated, primaryFields, detail
     { id: 'wroi_trend', node: <DetailRow label="WROI Trend" value={trendValue} valueColor={trendColor} /> },
     { id: 'profit_per_day', node: <DetailRow label="Profit per Day" value={formatPlainNumber(holding.profit_per_day, 1)} /> },
     { id: 'age', node: <DetailRow label="Age" value={ageValue} /> },
+    { id: 'history', node: <DetailRow label="History" value={historyValue} /> },
     { id: 'quality', node: <DetailRow label="Quality" value={holding.quality || '-'} /> },
     {
       id: 'exit_score',

@@ -14,15 +14,21 @@ import {
   ExpandMore as ExpandIcon,
   Delete as DeleteIcon,
   Tune as NormalizeIcon,
+  TrendingUp as RevisionIcon,
 } from '@mui/icons-material';
+import { ProtectionStatusChip } from './ProtectionStatusChip';
 import type { GTTOrder } from './gttDisplay';
 import {
   brokerLabel,
   formatCurrency,
+  formatDateTime,
   formatNumber,
   orderPrice,
+  orderProtectionStatus,
   orderSide,
   orderStatus,
+  orderSuggestedTrigger,
+  orderTriggerGap,
 } from './gttDisplay';
 
 interface MobileGTTOrderCardProps {
@@ -31,7 +37,8 @@ interface MobileGTTOrderCardProps {
   duplicate: boolean;
   onToggleSelect: () => void;
   onDelete: () => void;
-  onNormalize: () => void;
+  onNormalize?: () => void;
+  onRevise?: () => void;
 }
 
 function MobileGTTOrderCardBase({
@@ -41,6 +48,7 @@ function MobileGTTOrderCardBase({
   onToggleSelect,
   onDelete,
   onNormalize,
+  onRevise,
 }: MobileGTTOrderCardProps) {
   const [expanded, setExpanded] = useState(false);
   const side = orderSide(order);
@@ -83,29 +91,40 @@ function MobileGTTOrderCardBase({
         >
           <Box>
             <Typography variant="caption" color="text.secondary" display="block">
-              Trigger
+              {side === 'SELL' ? 'CMP' : 'Trigger'}
             </Typography>
             <Typography variant="body2" fontWeight={700} noWrap>
-              {formatNumber(order['Trigger Price'])}
+              {formatNumber(side === 'SELL' ? order.LTP : order['Trigger Price'])}
             </Typography>
           </Box>
           <Box>
             <Typography variant="caption" color="text.secondary" display="block">
-              Order Price
+              {side === 'SELL' ? 'Current Trigger' : 'Order Price'}
             </Typography>
             <Typography variant="body2" fontWeight={700} noWrap>
-              {formatNumber(orderPrice(order))}
+              {formatNumber(side === 'SELL' ? order['Trigger Price'] : orderPrice(order))}
             </Typography>
           </Box>
           <Box>
             <Typography variant="caption" color="text.secondary" display="block">
-              Qty
+              {side === 'SELL' ? 'Suggested Trigger' : 'Qty'}
             </Typography>
             <Typography variant="body2" fontWeight={700} noWrap>
-              {order.Qty}
+              {side === 'SELL' ? formatNumber(orderSuggestedTrigger(order)) : order.Qty}
             </Typography>
           </Box>
         </Box>
+
+        {side === 'SELL' ? (
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mt: 1, flexWrap: 'wrap' }}>
+            <ProtectionStatusChip status={orderProtectionStatus(order)} />
+            {order['Revision Available'] === false && order['Revision Reason'] ? (
+              <Typography variant="caption" color="text.secondary" sx={{ minWidth: 0 }}>
+                {order['Revision Reason']}
+              </Typography>
+            ) : null}
+          </Box>
+        ) : null}
 
         {duplicate && <Chip label="DUPLICATE SYMBOL" size="small" color="warning" sx={{ mt: 1 }} />}
 
@@ -117,47 +136,120 @@ function MobileGTTOrderCardBase({
                 {order['GTT ID'] || '-'}
               </Box>
             </Typography>
-            <Typography variant="body2" color="text.secondary">
-              CMP:{' '}
-              <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
-                {formatNumber(order.LTP)}
-              </Box>
-            </Typography>
-            <Typography variant="body2" color="text.secondary">
-              Variance:{' '}
-              <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
-                {formatNumber(order['Variance (%)'])}%
-              </Box>
-            </Typography>
-            <Typography variant="body2" color="text.secondary">
-              Order value:{' '}
-              <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
-                {formatCurrency(order['Buy Amount'] ?? order.Qty * (orderPrice(order) || 0))}
-              </Box>
-            </Typography>
-            <Box sx={{ display: 'flex', gap: 1, mt: 1.5 }}>
+            {side === 'SELL' ? (
+              <>
+                <Typography variant="body2" color="text.secondary">
+                  Quantity:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {order.Qty}
+                  </Box>
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Limit Price:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {order['Order Price'] == null ? 'Trigger only' : formatNumber(order['Order Price'])}
+                  </Box>
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Trigger Gap:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {formatNumber(orderTriggerGap(order))}%
+                  </Box>
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  ATR:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {formatNumber(order.ATR, 4)}
+                  </Box>
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Protected / Unprotected:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {order['Protected Qty'] ?? 'N/A'} / {order['Unprotected Qty'] ?? 'N/A'}
+                  </Box>
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Broker:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {brokerLabel(order)}
+                  </Box>
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Exit Strategy:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {String((order as unknown as Record<string, unknown>).ExitStrategy || 'Not linked')}
+                  </Box>
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Last Trigger Change:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {formatDateTime(order['Last Revised At'])}
+                  </Box>
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Creation Time:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {formatDateTime(order['Created At'])}
+                  </Box>
+                </Typography>
+              </>
+            ) : (
+              <>
+                <Typography variant="body2" color="text.secondary">
+                  CMP:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {formatNumber(order.LTP)}
+                  </Box>
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Variance:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {formatNumber(order['Variance (%)'])}%
+                  </Box>
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Order value:{' '}
+                  <Box component="span" sx={{ color: 'text.primary', fontWeight: 700 }}>
+                    {formatCurrency(order['Buy Amount'] ?? order.Qty * (orderPrice(order) || 0))}
+                  </Box>
+                </Typography>
+              </>
+            )}
+            <Box sx={{ display: 'flex', gap: 1, mt: 1.5, flexWrap: 'wrap' }}>
+              {side === 'SELL' && onRevise ? (
+                <Button
+                  size="small"
+                  variant="contained"
+                  color="info"
+                  startIcon={<RevisionIcon />}
+                  onClick={onRevise}
+                  sx={{ minHeight: 40, flex: '1 1 150px' }}
+                >
+                  Review Revision
+                </Button>
+              ) : null}
               <Button
                 size="small"
                 variant="outlined"
                 color="error"
                 startIcon={<DeleteIcon />}
                 onClick={onDelete}
-                fullWidth
-                sx={{ minHeight: 40 }}
+                sx={{ minHeight: 40, flex: '1 1 150px' }}
               >
-                Delete
+                {side === 'SELL' ? 'Cancel SELL GTT' : 'Delete'}
               </Button>
-              <Button
-                size="small"
-                variant="outlined"
-                color="info"
-                startIcon={<NormalizeIcon />}
-                onClick={onNormalize}
-                fullWidth
-                sx={{ minHeight: 40 }}
-              >
-                Normalize
-              </Button>
+              {side !== 'SELL' && onNormalize ? (
+                <Button
+                  size="small"
+                  variant="outlined"
+                  color="info"
+                  startIcon={<NormalizeIcon />}
+                  onClick={onNormalize}
+                  sx={{ minHeight: 40, flex: '1 1 150px' }}
+                >
+                  Normalize
+                </Button>
+              ) : null}
             </Box>
           </Box>
         </Collapse>

@@ -9,14 +9,48 @@ export interface StrategyFormValues {
 
 export type StrategyFormErrors = Partial<Record<keyof StrategyFormValues, string>>;
 
+const inrFormatter = new Intl.NumberFormat('en-IN', {
+  style: 'currency',
+  currency: 'INR',
+  minimumFractionDigits: 0,
+  maximumFractionDigits: 2,
+});
+
+const inrPriceFormatter = new Intl.NumberFormat('en-IN', {
+  style: 'currency',
+  currency: 'INR',
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
+export function formatCurrency(
+  value: number | string | null | undefined,
+  options?: { minimumFractionDigits?: number; maximumFractionDigits?: number },
+): string {
+  if (value === null || value === undefined || value === '') return '-';
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return '-';
+  if (options) {
+    return new Intl.NumberFormat('en-IN', {
+      style: 'currency',
+      currency: 'INR',
+      minimumFractionDigits: options.minimumFractionDigits ?? 0,
+      maximumFractionDigits: options.maximumFractionDigits ?? 2,
+    }).format(n);
+  }
+  return inrFormatter.format(n);
+}
+
 export function formatAllocation(value: number | null | undefined): string {
   if (value === null || value === undefined) return '-';
-  return `₹${value.toLocaleString()}`;
+  return formatCurrency(value, { minimumFractionDigits: 0, maximumFractionDigits: 0 });
 }
 
 export function formatPrice(value: number | null | undefined): string {
   if (value === null || value === undefined) return '-';
-  return `₹${value.toFixed(2)}`;
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return '-';
+  return inrPriceFormatter.format(n);
 }
 
 export function parseNumericInput(input: string): number | null {

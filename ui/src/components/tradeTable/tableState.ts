@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GridValidRowModel } from '@mui/x-data-grid';
 import { getAllowedOperators, resolveTradeTableConfig } from './config';
 import type {
@@ -142,10 +142,25 @@ export function applyTradeSearch<T extends GridValidRowModel>(
   return rows.filter((row) => normalizeText(getColumnValue(row, col)).includes(q));
 }
 
+function isMissingSortValue(value: unknown, dataType: TradeColumnDef['dataType']): boolean {
+  if (value == null) return true;
+  if (dataType === 'number') return toNumber(value) == null;
+  if (dataType === 'date') return toTimestamp(value) == null;
+  if (dataType === 'boolean') {
+    if (typeof value === 'boolean') return false;
+    const text = normalizeText(value);
+    return !(text === 'true' || text === 'yes' || text === '1' || text === 'false' || text === 'no' || text === '0');
+  }
+  if (dataType === 'text' || dataType === 'categorical') return normalizeText(value) === '';
+  return false;
+}
+
 export function compareTradeValues(a: unknown, b: unknown, dataType: TradeColumnDef['dataType']): number {
-  if (a == null && b == null) return 0;
-  if (a == null) return 1; // missing last
-  if (b == null) return -1;
+  const aMissing = isMissingSortValue(a, dataType);
+  const bMissing = isMissingSortValue(b, dataType);
+  if (aMissing && bMissing) return 0;
+  if (aMissing) return 1; // missing last
+  if (bMissing) return -1;
 
   if (dataType === 'number') {
     const na = toNumber(a);
@@ -164,9 +179,12 @@ export function compareTradeValues(a: unknown, b: unknown, dataType: TradeColumn
     return ta - tb;
   }
   if (dataType === 'boolean') {
-    const ba = a === true ? 1 : 0;
-    const bb = b === true ? 1 : 0;
-    return ba - bb;
+    const toBool = (v: unknown): number => {
+      if (typeof v === 'boolean') return v ? 1 : 0;
+      const t = normalizeText(v);
+      return (t === 'true' || t === 'yes' || t === '1') ? 1 : 0;
+    };
+    return toBool(a) - toBool(b);
   }
   return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
 }
@@ -180,19 +198,33 @@ export function applyTradeSort<T extends GridValidRowModel>(
   const column = columns.find((c) => c.id === sort.field);
   if (!column || !column.sortable) return rows;
   const dir = sort.direction === 'asc' ? 1 : -1;
-  return [...rows].sort((a, b) => dir * compareTradeValues(getColumnValue(a, column), getColumnValue(b, column), column.dataType));
+  return [...rows].sort((a, b) => {
+    const av = getColumnValue(a, column);
+    const bv = getColumnValue(b, column);
+    const aMissing = isMissingSortValue(av, column.dataType);
+    const bMissing = isMissingSortValue(bv, column.dataType);
+    // Missing/null/undefined/invalid always at bottom for both asc and desc.
+    if (aMissing || bMissing) {
+      if (aMissing && bMissing) return 0;
+      return aMissing ? 1 : -1;
+    }
+    return dir * compareTradeValues(av, bv, column.dataType);
+  });
 }
 
 export interface UseTradeTableStateOptions<T extends GridValidRowModel> {
   config: TradeTableConfig<T>;
   rows: T[];
   getRowId: (row: T) => string | number;
+  /** Optional page-level filter applied after search/column filters but before sorting. */
+  rowFilter?: (row: T) => boolean;
 }
 
 export function useTradeTableState<T extends GridValidRowModel>({
   config,
   rows,
   getRowId,
+  rowFilter,
 }: UseTradeTableStateOptions<T>) {
   const resolved = useMemo(() => resolveTradeTableConfig(config), [config]);
   const [sort, setSort] = useState<TradeSortState | null>(resolved.defaultSort);
@@ -206,6 +238,43 @@ export function useTradeTableState<T extends GridValidRowModel>({
   );
   const [columnOrder, setColumnOrder] = useState<string[]>(() => resolved.columns.map((c) => c.id));
 
+  // Admin UI config arrives asynchronously. Follow changed defaults for columns
+  // the user has not toggled, and add newly registered columns (for example the
+  // optional Holdings History column) without discarding local table state.
+  const columnDefaults = useMemo(
+    () => new Map(resolved.columns.map((column) => [column.id, column.visible])),
+    [resolved.columns],
+  );
+  const previousColumnDefaultsRef = useRef(columnDefaults);
+  useEffect(() => {
+    const previousDefaults = previousColumnDefaultsRef.current;
+    previousColumnDefaultsRef.current = columnDefaults;
+    setColumnVisibility((current) => {
+      const next = { ...current };
+      let changed = false;
+      for (const [id, visible] of columnDefaults) {
+        if (!(id in next)) {
+          next[id] = visible;
+          changed = true;
+        } else if (previousDefaults.get(id) !== visible && current[id] === previousDefaults.get(id)) {
+          next[id] = visible;
+          changed = true;
+        }
+      }
+      return changed ? next : current;
+    });
+    setColumnOrder((current) => {
+      const known = new Set(columnDefaults.keys());
+      const next = current.filter((id) => known.has(id));
+      for (const id of columnDefaults.keys()) {
+        if (!next.includes(id)) next.push(id);
+      }
+      return next.length === current.length && next.every((id, index) => id === current[index])
+        ? current
+        : next;
+    });
+  }, [columnDefaults]);
+
   const visibleColumnIds = useMemo(
     () => columnOrder.filter((id) => columnVisibility[id] !== false),
     [columnOrder, columnVisibility],
@@ -213,13 +282,20 @@ export function useTradeTableState<T extends GridValidRowModel>({
 
   const searchedRows = useMemo(() => applyTradeSearch(rows, search, resolved), [rows, search, resolved]);
   const filteredRows = useMemo(
-    () => applyTradeFilters(searchedRows, filters, resolved.columns),
-    [searchedRows, filters, resolved.columns],
+    () => {
+      const filtered = applyTradeFilters(searchedRows, filters, resolved.columns);
+      return rowFilter ? filtered.filter(rowFilter) : filtered;
+    },
+    [searchedRows, filters, resolved.columns, rowFilter],
   );
   const sortedRows = useMemo(
     () => applyTradeSort(filteredRows, sort, resolved.columns),
     [filteredRows, sort, resolved.columns],
   );
+
+  useEffect(() => {
+    setPage(0);
+  }, [rowFilter]);
 
   const activeFilterCount = filters.length;
 

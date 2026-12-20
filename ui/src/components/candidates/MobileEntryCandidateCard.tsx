@@ -9,6 +9,7 @@ import {
 } from '@mui/material';
 import type { NormalizedCandidate } from '../../types';
 import {
+  candidateKey,
   candidateStatusColor,
   candidateStrategyColor,
   candidateStrategyLabel,
@@ -24,7 +25,7 @@ interface MobileEntryCandidateCardProps {
   hasActiveOrder: boolean;
   selected: boolean;
   disabled: boolean;
-  onToggle: (symbol: string) => void;
+  onToggle: (candidateKey: string) => void;
 }
 
 function toNumber(value: unknown): number | null {
@@ -156,9 +157,11 @@ function MobileEntryCandidateCardBase({
         <Box sx={{ display: 'flex', alignItems: 'flex-start', gap: 1, minWidth: 0 }}>
           <Checkbox
             checked={selected}
-            onChange={() => onToggle(candidate.symbol)}
+            onChange={() => onToggle(candidateKey(candidate))}
             disabled={!selectable || disabled}
-            inputProps={{ 'aria-label': `Select ${candidate.symbol}` }}
+            inputProps={{
+              'aria-label': `Select ${candidate.symbol} ${getLevelLabel(candidate)}`,
+            }}
             sx={{ mt: -0.5, ml: -0.5 }}
           />
           <Box sx={{ minWidth: 0, flex: 1 }}>

@@ -25,6 +25,7 @@ import {
 import { NormalizedCandidate, PlaceOrderResult } from '../types';
 import { ResponsiveDialog } from './ResponsiveDialog';
 import {
+  candidateKey,
   candidateStrategyColor,
   candidateStrategyLabel,
   fmtCurrency,
@@ -49,7 +50,7 @@ interface PlaceOrdersDialogProps {
   onClose: () => void;
   onConfirm: () => void;
   candidates: NormalizedCandidate[];
-  selected: string[];
+  selectedKeys: string[];
   results: PlaceOrderResult[] | null;
   placing: boolean;
 }
@@ -72,7 +73,7 @@ export default function PlaceOrdersDialog({
   onClose,
   onConfirm,
   candidates,
-  selected,
+  selectedKeys,
   results,
   placing,
 }: PlaceOrdersDialogProps) {
@@ -87,9 +88,9 @@ export default function PlaceOrdersDialog({
 
   const reviewData = useMemo(() => {
     return candidates.filter(
-      (c) => selected.includes(c.symbol) && c.is_selectable && c.side === 'BUY'
+      (c) => selectedKeys.includes(candidateKey(c)) && c.is_selectable && c.side === 'BUY'
     );
-  }, [candidates, selected]);
+  }, [candidates, selectedKeys]);
 
   const reviewSummary = useMemo(() => {
     const mleCount = reviewData.filter((c) => c.strategy_type === 'MULTI_LEVEL').length;
@@ -218,7 +219,7 @@ export default function PlaceOrdersDialog({
         )}
       </Box>
 
-      {results!.map((result) => {
+      {results!.map((result, idx) => {
         const isSuccess = result.status === 'Success';
         const isFailed = result.status === 'Fail';
         const statusLabel = isSuccess
@@ -228,7 +229,7 @@ export default function PlaceOrdersDialog({
             : (result.status || 'SKIPPED').toUpperCase();
         return (
           <Box
-            key={`${result.symbol}-${result.strategy_type}`}
+            key={`${result.symbol}-${result.strategy_type}-${result.order_price}-${result.trigger_price}-${idx}`}
             sx={{ border: 1, borderColor: 'divider', borderRadius: 1, p: 1.5, mb: 1.5 }}
           >
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
@@ -290,6 +291,7 @@ export default function PlaceOrdersDialog({
                     <TableRow>
                       <TableCell>Symbol</TableCell>
                       <TableCell>Strategy</TableCell>
+                      <TableCell>Level/Leg</TableCell>
                       <TableCell align="right">Qty</TableCell>
                       <TableCell align="right">Order Price</TableCell>
                       <TableCell align="right">Trigger Price</TableCell>
@@ -298,7 +300,7 @@ export default function PlaceOrdersDialog({
                   </TableHead>
                   <TableBody>
                     {reviewData.map((c) => (
-                      <TableRow key={c.symbol}>
+                      <TableRow key={candidateKey(c)}>
                         <TableCell>
                           <Typography variant="body2" fontWeight={600}>
                             {c.symbol}
@@ -312,6 +314,7 @@ export default function PlaceOrdersDialog({
                             variant="outlined"
                           />
                         </TableCell>
+                        <TableCell>{getLevelLabel(c)}</TableCell>
                         <TableCell align="right">{c.qty}</TableCell>
                         <TableCell align="right">{fmtCurrency(c.order_price)}</TableCell>
                         <TableCell align="right">{fmtCurrency(c.trigger_price)}</TableCell>
@@ -376,8 +379,8 @@ export default function PlaceOrdersDialog({
                     </TableRow>
                   </TableHead>
                   <TableBody>
-                    {results!.map((r) => (
-                      <TableRow key={r.symbol}>
+                    {results!.map((r, idx) => (
+                      <TableRow key={`${r.symbol}-${r.strategy_type}-${r.order_price}-${r.trigger_price}-${idx}`}>
                         <TableCell>
                           {r.status === 'Success' ? (
                             <CheckIcon fontSize="small" color="success" />

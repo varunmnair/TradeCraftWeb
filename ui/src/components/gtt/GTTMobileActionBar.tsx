@@ -1,21 +1,27 @@
-import { Box, Button, Typography } from '@mui/material';
-import { Delete as DeleteIcon, Tune as NormalizeIcon } from '@mui/icons-material';
+import { Box, Button, IconButton, Tooltip, Typography } from '@mui/material';
+import {
+  Delete as DeleteIcon,
+  Tune as NormalizeIcon,
+  TrendingUp as RevisionIcon,
+} from '@mui/icons-material';
 import { layout, overlayZIndex } from '../../theme';
 
 interface GTTMobileActionBarProps {
   count: number;
   disabled: boolean;
+  mode?: 'BUY' | 'SELL';
   onDelete: () => void;
-  onNormalize: () => void;
-  onClear: () => void;
+  onNormalize?: () => void;
+  onRevise?: () => void;
 }
 
 export function GTTMobileActionBar({
   count,
   disabled,
+  mode = 'BUY',
   onDelete,
   onNormalize,
-  onClear,
+  onRevise,
 }: GTTMobileActionBarProps) {
   if (count === 0) return null;
 
@@ -46,6 +52,22 @@ export function GTTMobileActionBar({
           {count} selected
         </Typography>
       </Box>
+      {mode === 'SELL' && onRevise ? (
+        <Tooltip title={count === 1 ? 'Review revision' : 'Select one SELL GTT to revise'}>
+          <span>
+            <IconButton
+              size="small"
+              color="info"
+              onClick={onRevise}
+              disabled={disabled || count !== 1}
+              aria-label="Review SELL GTT revision"
+              sx={{ minWidth: 40, minHeight: 40 }}
+            >
+              <RevisionIcon />
+            </IconButton>
+          </span>
+        </Tooltip>
+      ) : null}
       <Button
         size="small"
         variant="contained"
@@ -55,22 +77,21 @@ export function GTTMobileActionBar({
         disabled={disabled}
         sx={{ minHeight: 40, px: 1, textTransform: 'none', whiteSpace: 'nowrap' }}
       >
-        Delete
+        {mode === 'SELL' ? 'Cancel SELL' : 'Delete'}
       </Button>
-      <Button
-        size="small"
-        variant="outlined"
-        color="info"
-        startIcon={<NormalizeIcon />}
-        onClick={onNormalize}
-        disabled={disabled}
-        sx={{ minHeight: 40, px: 1, textTransform: 'none', whiteSpace: 'nowrap' }}
-      >
-        Adjust
-      </Button>
-      <Button size="small" onClick={onClear} disabled={disabled} sx={{ minHeight: 40, px: 0.5 }}>
-        Clear
-      </Button>
+      {mode === 'BUY' && onNormalize ? (
+        <Button
+          size="small"
+          variant="outlined"
+          color="info"
+          startIcon={<NormalizeIcon />}
+          onClick={onNormalize}
+          disabled={disabled}
+          sx={{ minHeight: 40, px: 1, textTransform: 'none', whiteSpace: 'nowrap' }}
+        >
+          Adjust
+        </Button>
+      ) : null}
     </Box>
   );
 }

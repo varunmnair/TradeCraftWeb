@@ -74,6 +74,7 @@ function MobileEntryStrategyCardBase({
   const deltaValue = delta == null ? '-' : `${delta > 0 ? '+' : ''}${delta.toFixed(2)}%`;
   const deltaColor = getDeltaColor(delta);
 
+  const anyStrategy = strategy as any;
   const metricDefs: Record<string, { label: string; value: ReactNode; color?: string }> = {
     cmp: { label: 'CMP', value: formatPrice(cmp) },
     delta_pct: { label: 'Variance', value: deltaValue, color: deltaColor },
@@ -81,6 +82,10 @@ function MobileEntryStrategyCardBase({
     entry1: { label: 'Entry 1', value: formatPrice(strategy.entry1) },
     entry2: { label: 'Entry 2', value: formatPrice(strategy.entry2) },
     entry3: { label: 'Entry 3', value: formatPrice(strategy.entry3) },
+    opportunity_score: { label: 'Opp Score', value: anyStrategy.opportunity_score != null ? Number(anyStrategy.opportunity_score).toFixed(1) : (anyStrategy.score_status || '-') },
+    entry_readiness: { label: 'Readiness', value: anyStrategy.entry_readiness ? String(anyStrategy.entry_readiness).replace(/_/g,' ') : '-' },
+    quality_tier: { label: 'Inv Quality', value: anyStrategy.quality_tier || '-' },
+    review_due: { label: 'Review Due', value: strategy.review_due ? 'Due' : 'OK' },
   };
   const primaryMetricIds = primary.filter((id) => metricDefs[id]).slice(0, 4);
 
@@ -111,6 +116,10 @@ function MobileEntryStrategyCardBase({
           {hasD('cmp') && <ValueRow label="CMP" value={formatPrice(cmp)} />}
           {hasD('delta_pct') && <ValueRow label="Variance" value={deltaValue} valueColor={deltaColor} />}
           {hasD('updated_at') && <ValueRow label="Updated" value={formatDate(strategy.updated_at)} />}
+          {hasD('opportunity_score') && <ValueRow label="Opportunity Score" value={anyStrategy.opportunity_score != null ? Number(anyStrategy.opportunity_score).toFixed(1) : (anyStrategy.score_status || '-')} />}
+          {hasD('entry_readiness') && <ValueRow label="Entry Readiness" value={anyStrategy.entry_readiness ? String(anyStrategy.entry_readiness).replace(/_/g,' ') : '-'} />}
+          {hasD('quality_tier') && <ValueRow label="Investment Quality" value={anyStrategy.quality_tier || '-'} />}
+          {hasD('review_due') && <ValueRow label="Review Due" value={strategy.review_due ? 'Due' : 'OK'} />}
           {hasD('swing_eligible') && (
             <>
               <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 2, py: 0.75 }}>

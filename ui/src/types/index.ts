@@ -161,6 +161,68 @@ export interface OrderHistoryStatus {
   date_to: string | null;
   skipped_symbols?: string[];
   errors?: string[];
+  /** Phase 2 structured import results, populated by upload/fetch. */
+  broker_account?: string | null;
+  imported_at?: string | null;
+  records_received?: number | null;
+  records_valid?: number | null;
+  records_inserted?: number | null;
+  records_updated?: number | null;
+  records_duplicate?: number | null;
+  records_rejected?: number | null;
+  records_ambiguous?: number | null;
+  warnings?: string[];
+}
+
+export type ReconciliationStatus =
+  | 'MATCHED'
+  | 'MISMATCHED'
+  | 'MISSING'
+  | 'NOT_VERIFIED';
+
+export type ReconciliationReliability =
+  | 'VERIFIED'
+  | 'NOT_VERIFIED'
+  | 'REVIEW_REQUIRED';
+
+export type ReconciliationOverallStatus =
+  | 'COMPLETE'
+  | 'PARTIAL'
+  | 'EMPTY'
+  | 'NOT_VERIFIED';
+
+export interface ReconciliationSymbol {
+  symbol: string;
+  exchange: string;
+  holding_quantity: number;
+  settled_quantity: number;
+  t1_quantity: number;
+  historical_net_quantity: number;
+  quantity_difference: number;
+  trade_count: number;
+  status: ReconciliationStatus;
+  reason: string | null;
+  reliability: ReconciliationReliability | null;
+  warnings: string[];
+}
+
+export interface TradeHistoryReconciliation {
+  session_id: string;
+  broker: string;
+  broker_account: string | null;
+  reconciled_at: string;
+  total_holdings: number;
+  matched_holdings: number;
+  mismatched_holdings: number;
+  missing_holdings: number;
+  not_verified_holdings: number;
+  coverage_pct: number;
+  overall_status: ReconciliationOverallStatus;
+  reliability: ReconciliationReliability;
+  warnings: string[];
+  trade_count: number;
+  symbols: ReconciliationSymbol[];
+  extra_trade_symbols: string[];
 }
 
 export type AgeReason = 
@@ -173,6 +235,7 @@ export type AgeReason =
 
 export interface HoldingsRow {
   symbol: string;
+  exchange?: string | null;
   quantity: number;
   average_price: number;
   last_price: number | null;
@@ -195,6 +258,13 @@ export interface HoldingsRow {
   thesis_broken?: boolean;
   thesis_break_price?: number | null;
   thesis_break_pct?: number | null;
+  /** Display metadata mapped from the account-scoped reconciliation response. */
+  history_status?: ReconciliationStatus | null;
+  history_reason?: string | null;
+  history_reliability?: ReconciliationReliability | null;
+  history_warnings?: string[];
+  history_quantity_difference?: number | null;
+  history_trade_count?: number | null;
 }
 
 export interface WroiScore {
@@ -222,6 +292,17 @@ export interface Trade {
   price: number;
   trade_id: string | null;
   source: string;
+  isin?: string | null;
+  exchange?: string | null;
+  segment?: string | null;
+  series?: string | null;
+  order_id?: string | null;
+  order_execution_time?: string | null;
+  /** Phase 2 ownership/identity metadata returned by the account-scoped API. */
+  broker_account?: string | null;
+  execution_identity?: string | null;
+  identity_confidence?: string | null;
+  ownership_status?: string | null;
 }
 
 export interface TradesListResponse {
@@ -352,8 +433,18 @@ export interface EntryStrategySummary {
   swing_reasons: string[] | null;
   thesis_break_price: number | null;
   review_status: string | null;
+  last_evaluated_at: string | null;
+  last_entry_revision_at: string | null;
+  opportunity_state?: string;
+  activated_at?: string | null;
+  banked_at?: string | null;
+  last_reviewed_at?: string | null;
+  state_changed_at?: string | null;
+  state_reason?: string | null;
   is_holding: boolean;
   holding_entry_level: string | null;
+  review_due?: boolean;
+  review_age_days?: number | null;
 }
 
 export interface EntryStrategyFull {
@@ -369,10 +460,20 @@ export interface EntryStrategyFull {
   created_at: string;
   updated_at: string;
   swing_eligible: boolean | null;
+  swing_avg_volume?: number | null;
+  swing_atr_percent?: number | null;
+  swing_range_percent?: number | null;
+  swing_reasons?: string[] | null;
   thesis_break_price: number | null;
   review_status: string | null;
   last_evaluated_at: string | null;
   last_entry_revision_at: string | null;
+  opportunity_state?: string;
+  activated_at?: string | null;
+  banked_at?: string | null;
+  last_reviewed_at?: string | null;
+  state_changed_at?: string | null;
+  state_reason?: string | null;
   da_eligible: boolean | null;
   da_status: string | null;
   da_last_evaluated_at: string | null;
@@ -509,6 +610,33 @@ export interface RestoreVersionResponse {
   symbol: string;
   restored_to_version: number;
   updated_at: string;
+}
+
+export interface LifecycleTransitionResult {
+  symbol: string;
+  success: boolean;
+  previous_state?: string | null;
+  new_state?: string | null;
+  reason_code?: string | null;
+  message?: string | null;
+  details?: Record<string, unknown> | null;
+}
+
+export interface BulkLifecycleResponse {
+  results: LifecycleTransitionResult[];
+  total_success: number;
+  total_failed: number;
+}
+
+export interface ActivateStrategyRequest {
+  trading_type: 'SWING' | 'LONG' | 'DAY';
+  approve_entry_levels: boolean;
+  reason?: string;
+  review_notes?: string;
+}
+
+export interface BulkActivateItem extends ActivateStrategyRequest {
+  symbol: string;
 }
 
 export interface EvaluateStrategyResponse {
@@ -664,6 +792,309 @@ export interface CandidatePlaceResponse {
   replayed?: boolean;
 }
 
+// ── Swing Exit Candidates (Phase 1 API) ─────────────────────────────────────
+
+export type ExitTradingType = 'SWING' | 'LONG' | 'DAY';
+export type ExitTrend =
+  | 'STRONG'
+  | 'WEAKENING_UPTREND'
+  | 'WEAKENING'
+  | 'SIDEWAYS'
+  | 'MIXED'
+  | 'FALLING'
+  | 'POTENTIAL_RECOVERY'
+  | 'UNKNOWN';
+export type ExitStrategy =
+  | 'CAPITAL_PROTECTION'
+  | 'PROFIT_BOOKING'
+  | 'PROFIT_PROTECTION'
+  | 'CAPITAL_RECOVERY'
+  | 'CAPITAL_EFFICIENCY';
+export type ExitAction = 'FULL' | 'PARTIAL' | 'HOLD_AND_PROTECT' | 'REVIEW' | 'NO_ACTION';
+export type ExitUrgency = 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW';
+export type ExitDataQuality = 'COMPLETE' | 'PARTIAL' | 'UNAVAILABLE';
+
+export interface ExitTrendMetrics {
+  candles_available?: number | null;
+  required_candles?: number | null;
+  current_close?: number | null;
+  ema_fast?: number | null;
+  ema_slow?: number | null;
+  ema_fast_slope_pct?: number | null;
+  ema_slow_slope_pct?: number | null;
+  atr?: number | null;
+  atr_pct?: number | null;
+  recent_high?: number | null;
+  recent_low?: number | null;
+  support?: number | null;
+  resistance?: number | null;
+  range_pct?: number | null;
+  price_distance_from_ema_fast_pct?: number | null;
+  volume_ratio?: number | null;
+  classification_reason?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ExitSupportingMetrics {
+  quantity?: number | null;
+  average_price?: number | null;
+  holding_cost_basis?: number | null;
+  allocation?: number | null;
+  allocation_band?: string | null;
+  sellable_quantity?: number | null;
+  sellable_quantity_verified?: boolean | null;
+  reserved_sell_quantity?: number | null;
+  available_sell_quantity?: number | null;
+  existing_sell_trigger?: number | null;
+  holding_age_reliable?: boolean | null;
+  holding_age_reason?: string | null;
+  age_review_intervals?: number | null;
+  trend_metrics?: ExitTrendMetrics | null;
+  trigger_calculation?: Record<string, unknown> | null;
+  da?: Record<string, unknown> | null;
+  data_quality_details?: Record<string, unknown> | null;
+  sell_order_state?: Record<string, unknown> | null;
+  reason_codes?: string[];
+  candles_available?: number | null;
+  [key: string]: unknown;
+}
+
+export interface ExitCandidate {
+  candidate_id: string;
+  symbol: string;
+  exchange: string | null;
+  broker_connection_id: number | null;
+  trading_type: string;
+  profit_pct: number | null;
+  holding_age_days: number | null;
+  allocation_utilization_pct: number | null;
+  trend: ExitTrend;
+  exit_strategy: ExitStrategy;
+  exit_action: ExitAction;
+  urgency: ExitUrgency;
+  suggested_sell_quantity: number;
+  cmp: number | null;
+  suggested_trigger: number | null;
+  trigger_gap_pct: number | null;
+  trigger_method?: string | null;
+  trigger_reason?: string | null;
+  trigger_warnings?: string[];
+  decision_trace?: Record<string, unknown> | null;
+  estimated_proceeds: number;
+  is_selectable: boolean;
+  reasons: string[];
+  supporting_metrics: ExitSupportingMetrics;
+  data_quality: ExitDataQuality;
+  evaluated_at: string;
+}
+
+export interface ExitCandidateSummary {
+  total: number;
+  executable: number;
+  full_exit: number;
+  partial_exit: number;
+  hold_and_protect: number;
+  review: number;
+  no_action: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  estimated_proceeds: number;
+}
+
+export interface ExitCandidateResult {
+  session_id: string | null;
+  broker: string | null;
+  broker_connection_id: number | null;
+  trading_type: string;
+  status: string;
+  candidates: ExitCandidate[];
+  summary: ExitCandidateSummary;
+  data_quality: ExitDataQuality | null;
+  evaluated_at: string;
+  message: string | null;
+}
+
+export interface ExitCandidateGenerateRequest {
+  session_id: string;
+  trading_type: ExitTradingType;
+  broker_connection_id?: number | null;
+}
+
+export interface ExitCandidateGenerateResponse {
+  job_id: number;
+  session_id: string;
+  trading_type: ExitTradingType;
+}
+
+export interface ExitSellPlaceOrderRequest {
+  candidate_id: string;
+  quantity: number;
+  trigger_price: number;
+  limit_price?: number | null;
+}
+
+export interface ExitSellPlaceRequest {
+  session_id: string;
+  trading_type: ExitTradingType;
+  broker_connection_id?: number | null;
+  evaluated_at: string;
+  orders: ExitSellPlaceOrderRequest[];
+  idempotency_key?: string;
+}
+
+export interface ExitSellPlaceOrderResult {
+  candidate_id: string | null;
+  symbol: string;
+  exchange: string | null;
+  quantity: number;
+  trigger_price: number;
+  limit_price: number | null;
+  cmp: number | null;
+  estimated_proceeds: number | null;
+  status: string;
+  broker_order_id: string | null;
+  message: string | null;
+}
+
+export interface ExitSellPlaceResponse {
+  session_id: string;
+  trading_type: ExitTradingType;
+  evaluated_at: string | null;
+  results: ExitSellPlaceOrderResult[];
+  replayed: boolean;
+  placement_status: string | null;
+}
+
+// ── SELL GTT Protection / Revision (Phase 4) ─────────────────────────────────
+
+export type ExitProtectionStatus =
+  | 'PROTECTED'
+  | 'REVISION_AVAILABLE'
+  | 'UNPROTECTED'
+  | 'STATUS_UNKNOWN';
+
+export type ExitRevisionMode = 'in_place' | 'cancel_replace' | 'unsupported';
+
+export interface ExitSellProtectionRow {
+  gtt_id: string | null;
+  symbol: string;
+  exchange: string | null;
+  broker: string | null;
+  quantity: number;
+  cmp: number | null;
+  current_trigger: number | null;
+  trigger_gap_pct: number | null;
+  suggested_trigger: number | null;
+  suggested_gap_pct: number | null;
+  suggested_limit_price: number | null;
+  improvement_pct: number | null;
+  atr: number | null;
+  order_price: number | null;
+  protection_status: ExitProtectionStatus;
+  protected_quantity: number;
+  holding_quantity: number;
+  unprotected_quantity: number;
+  sellable_quantity: number | null;
+  revision_available: boolean;
+  revision_mode: ExitRevisionMode;
+  revision_reason: string | null;
+  revision_reason_code: string | null;
+  requires_explicit_approval: boolean;
+  broker_status: string | null;
+  last_revised_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ExitSellProtectionResponse {
+  session_id: string;
+  broker: string | null;
+  broker_connection_id: number | null;
+  generated_at: string;
+  rows: ExitSellProtectionRow[];
+  warnings: string[];
+  data_quality: 'COMPLETE' | 'PARTIAL' | 'UNAVAILABLE';
+}
+
+export interface ExitRevisionReviewRequest {
+  session_id: string;
+  broker_connection_id?: number | null;
+  gtt_id: string;
+  proposed_trigger?: number | null;
+  proposed_limit_price?: number | null;
+  allow_cancel_replace?: boolean;
+}
+
+export interface ExitRevisionProposal {
+  gtt_id: string | null;
+  symbol: string;
+  exchange: string | null;
+  broker: string | null;
+  quantity: number;
+  cmp: number | null;
+  current_trigger: number | null;
+  current_limit_price: number | null;
+  proposed_trigger: number | null;
+  proposed_limit_price: number | null;
+  suggested_trigger: number | null;
+  atr: number | null;
+  current_gap_pct: number | null;
+  proposed_gap_pct: number | null;
+  improvement_pct: number | null;
+  tick_size: number | null;
+  revision_mode: ExitRevisionMode;
+  requires_explicit_approval: boolean;
+  last_revised_at: string | null;
+  holding_quantity: number;
+  sellable_quantity: number | null;
+  protected_quantity: number;
+  unprotected_quantity: number;
+  protection_status: ExitProtectionStatus;
+}
+
+export interface ExitRevisionReviewResponse {
+  status: 'READY' | 'BLOCKED' | 'UNSUPPORTED' | 'STATUS_UNKNOWN' | string;
+  proposal: ExitRevisionProposal;
+  reasons: string[];
+  reason_codes: string[];
+}
+
+export interface ExitRevisionConfirmRequest extends ExitRevisionReviewRequest {
+  idempotency_key?: string;
+}
+
+export interface ExitRevisionConfirmResponse {
+  status: 'SUCCESS' | 'FAILED' | 'UNCERTAIN' | 'UNSUPPORTED' | string;
+  symbol: string;
+  exchange: string | null;
+  broker: string | null;
+  gtt_id: string | null;
+  quantity: number;
+  cmp: number | null;
+  previous_trigger: number | null;
+  requested_trigger: number | null;
+  confirmed_trigger: number | null;
+  confirmed_quantity: number | null;
+  previous_limit_price: number | null;
+  requested_limit_price: number | null;
+  suggested_trigger: number | null;
+  atr: number | null;
+  revision_mode: ExitRevisionMode;
+  broker_order_id: string | null;
+  broker_status: string | null;
+  protection_status: ExitProtectionStatus;
+  protection_lost: boolean;
+  cancellation_status: string | null;
+  replacement_status: string | null;
+  cancelled_gtt_id: string | null;
+  replacement_gtt_id: string | null;
+  message: string;
+  replayed: boolean;
+  placement_status: string | null;
+}
+
 // ── UI Configuration (Phase 3) ──────────────────────────────────────────────
 
 export type UiDensity = 'compact' | 'comfortable';
@@ -712,7 +1143,14 @@ export interface UiPageConfig {
 
 export interface UiConfigPageSummary {
   page_id: string;
+  config_id?: string;
   label: string;
+  page_group_id?: string;
+  page_label?: string;
+  tab_id?: string | null;
+  tab_label?: string | null;
+  table_id?: string;
+  table_label?: string;
   search_supported: boolean;
   selection_supported: boolean;
   column_count: number;
@@ -740,4 +1178,95 @@ export interface UiPageConfigUpdatePayload {
     filterable?: boolean;
     position?: number;
   }>;
+}
+
+export interface UserTradingSettings {
+  trading_capital: number | string;
+  safety_reserve_pct: number | string;
+  active_opportunity_review_days: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface TradingSuitabilityItem {
+  symbol: string;
+  exchange: string;
+  trading_type: 'SWING' | 'LONG' | 'DAY' | string;
+  suitability_status: 'SUITABLE' | 'NOT_SUITABLE' | 'REVIEW_REQUIRED' | 'NOT_EVALUATED' | string;
+  evaluation_score?: number | null;
+  reasons: string[];
+  evaluated_at?: string | null;
+}
+
+export interface TradingSuitabilityListResponse {
+  symbol: string;
+  exchange: string;
+  results: TradingSuitabilityItem[];
+}
+
+
+export type CapitalDataQuality = 'COMPLETE' | 'PARTIAL' | 'UNAVAILABLE';
+
+export interface CapitalSummary {
+  trading_capital: number | string;
+  safety_reserve_pct: number | string;
+  deployment_limit: number | string;
+  holdings_invested: number | string;
+  outstanding_buy_commitment: number | string;
+  committed_capital: number | string;
+  raw_headroom: number | string;
+  deployment_headroom: number | string;
+  data_quality: CapitalDataQuality;
+  warnings: string[];
+  missing_sources: string[];
+  calculated_at: string;
+  broker_connection_id?: number | null;
+  broker_name?: string | null;
+  breakdown?: Record<string, unknown>;
+}
+
+export type OpportunityScoreStatus = 'COMPLETE' | 'PARTIAL' | 'UNAVAILABLE';
+export type EntryReadinessStatus = 'READY' | 'WATCH' | 'NOT_READY' | 'NOT_EVALUATED' | 'UNAVAILABLE';
+
+export interface OpportunityComponentScores {
+  trend_reversal?: number | null;
+  entry_attractiveness?: number | null;
+  swing_suitability?: number | null;
+  investment_quality?: number | null;
+}
+
+export interface OpportunityEvaluation {
+  symbol: string;
+  exchange?: string | null;
+  trading_type: string;
+  opportunity_state?: string | null;
+  opportunity_score?: number | null;
+  score_status: OpportunityScoreStatus;
+  entry_readiness: EntryReadinessStatus;
+  component_scores: OpportunityComponentScores;
+  quality_tier?: string | null;
+  swing_suitability?: Record<string, unknown> | null;
+  entry_levels_revision_required: boolean;
+  reasons: string[];
+  missing_inputs: string[];
+  evaluated_at?: string | null;
+  activation_review_required?: boolean;
+  technical_screening_passed?: boolean;
+  blocking_reasons?: string[];
+}
+
+export interface OpportunityBulkEvaluateRequest {
+  symbols: string[];
+  trading_type?: string;
+}
+
+export interface OpportunityBulkEvaluateResponse {
+  results: OpportunityEvaluation[];
+}
+
+export interface OpportunityRankingResponse {
+  trading_type: string;
+  state: string;
+  confirmed: OpportunityEvaluation[];
+  provisional: OpportunityEvaluation[];
 }

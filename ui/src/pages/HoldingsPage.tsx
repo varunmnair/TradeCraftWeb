@@ -1,39 +1,70 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Box,
   Button,
   Chip,
-  CircularProgress,
   IconButton,
-  LinearProgress,
-  Menu,
-  MenuItem,
-  ListItemIcon,
-  ListItemText,
   Paper,
-  TextField,
+  Table,
+  TableBody,
+  TableCell,
+  TableContainer,
+  TableHead,
+  TablePagination,
+  TableRow,
+  TableSortLabel,
   Tooltip,
   Typography,
 } from '@mui/material';
+import { useTheme } from '@mui/material/styles';
+import useMediaQuery from '@mui/material/useMediaQuery';
 import {
-  CloudSync as SyncIcon,
   InfoOutlined,
-  MoreVert as MoreVertIcon,
   Refresh as RefreshIcon,
-  Upload as UploadIcon,
 } from '@mui/icons-material';
+import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { useSession } from '../context/SessionContext';
-import type { HoldingsRow, OrderHistoryStatus, Trade, WroiScore } from '../types';
-import { AGE_REASON_MESSAGES, NOT_CALCULATED_TOOLTIP } from '../components/holdings/holdingDisplay';
+import type {
+  HoldingsRow,
+  TradeHistoryReconciliation,
+  WroiScore,
+} from '../types';
+import {
+  getAgeTooltipText,
+  NOT_CALCULATED_TOOLTIP,
+} from '../components/holdings/holdingDisplay';
+import {
+  buildReconciliationIndex,
+  deriveHoldingHistory,
+  formatHistoryCode,
+  HISTORY_COLUMN_ID,
+  HISTORY_STATUS_VALUES,
+  historyInstrumentKey,
+  holdingHistoryTooltip,
+  overallHistoryColor,
+  overallHistoryLabel,
+  reconciliationMatchesContext,
+  symbolHistoryColor,
+  symbolHistoryLabel,
+} from '../components/holdings/historyStatus';
 import { MobileHoldingCard } from '../components/holdings/MobileHoldingCard';
 import { ResponsivePageHeader } from '../components/ResponsivePageHeader';
 import { TradePageLayout } from '../components/TradePageLayout';
 import { TradeStatusAlert } from '../components/TradeStatusAlert';
 import { TradeSummaryStrip } from '../components/TradeSummaryStrip';
-import { TradeDataTable } from '../components/tradeTable/TradeDataTable';
-import type { TradeColumnDef } from '../components/tradeTable/types';
+import { TradeLoadingState } from '../components/TradeLoadingState';
+import { TradeEmptyState } from '../components/TradeEmptyState';
+import {
+  formatCurrency,
+  formatNumber,
+  formatPercent,
+} from '../components/tradeTable/formatters';
+import { TradeColumnSelector } from '../components/tradeTable/TradeColumnSelector';
+import { applyTradeSort } from '../components/tradeTable/tableState';
+import { resolveTradeTableConfig } from '../components/tradeTable/config';
+import type { TradeColumnDef, TradeSortState } from '../components/tradeTable/types';
 import { tradeTableRegistry } from '../config/tradeTableRegistry';
 import { uiPageConfigToTradeTableConfig, useUiPageConfig } from '../hooks/useUiPageConfig';
 
@@ -43,68 +74,135 @@ const UnpopulatedIcon = () => (
   </Tooltip>
 );
 
-type HoldingDisplayRow = HoldingsRow & { id: string | number; wroi_trend?: string | null };
+type HoldingDisplayRow = HoldingsRow & {
+  id: string;
+  wroi_trend?: string | null;
+};
+
+function isSessionExpired(message: string): boolean {
+  return message.includes('Session expired') || message.includes('Session not found');
+}
+
+function friendlyError(message: string, fallback: string): string {
+  if (isSessionExpired(message)) {
+    return 'Session expired. Please restart your session from the Sessions page.';
+  }
+  return message || fallback;
+}
+
+function warningTooltipTitle(warnings: string[]): string {
+  const shown = warnings.slice(0, 8).map((warning) => formatHistoryCode(warning));
+  if (warnings.length > shown.length) {
+    shown.push(`+${warnings.length - shown.length} more`);
+  }
+  return shown.join('\n');
+}
 
 export default function HoldingsPage() {
   const { sessionId, sessionInfo } = useSession();
+  const navigate = useNavigate();
 
   const [holdings, setHoldings] = useState<HoldingsRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
-  const [orderHistory, setOrderHistory] = useState<OrderHistoryStatus | null>(null);
-  const [fetchingOrderHistory, setFetchingOrderHistory] = useState(false);
-  const [uploadingOrderHistory, setUploadingOrderHistory] = useState(false);
-  const [orderHistoryDays, setOrderHistoryDays] = useState<number>(100);
-  const [symbolSearch, setSymbolSearch] = useState('');
-  const [trades, setTrades] = useState<Trade[]>([]);
-  const [searchingTrades, setSearchingTrades] = useState(false);
-  const [searchError, setSearchError] = useState<string | null>(null);
+  const [reconciliation, setReconciliation] = useState<TradeHistoryReconciliation | null>(null);
+  const [reconciliationLoading, setReconciliationLoading] = useState(false);
+  const [reconciliationError, setReconciliationError] = useState('');
   const [wroiTrends, setWroiTrends] = useState<Record<string, string> | null>(null);
   const [scores, setScores] = useState<Record<string, WroiScore> | null>(null);
   const [computingWroiTrend, setComputingWroiTrend] = useState(false);
-  const [actionMenuAnchorEl, setActionMenuAnchorEl] = useState<HTMLElement | null>(null);
-  const [orderHistoryExpanded, setOrderHistoryExpanded] = useState(false);
+
+  const holdingsRequestRef = useRef(0);
+  const reconciliationRequestRef = useRef(0);
+  const broker = (sessionInfo?.broker || '').toLowerCase();
+  const brokerAccount = sessionInfo?.user_id || '';
+  const contextKey = sessionId ? `${sessionId}:${broker}:${brokerAccount}` : '';
 
   const { config: uiConfig } = useUiPageConfig('holdings');
+  const theme = useTheme();
+  const isMobile = useMediaQuery(theme.breakpoints.down('md'));
+  const [sort, setSort] = useState<TradeSortState | null>(null);
+  const [page, setPage] = useState(0);
+  const [pageSize, setPageSize] = useState(25);
+  const [columnVisibility, setColumnVisibility] = useState<Record<string, boolean>>({});
 
-  const fetchHoldings = useCallback(async () => {
-    if (!sessionId) return;
+  const loadHoldings = useCallback(async (id: string) => {
+    const requestId = ++holdingsRequestRef.current;
     setLoading(true);
     try {
-      const data = await api.getAnalyzedHoldings(sessionId);
-      const itemsWithId = data.results.map((item: any, index: number) => ({
-        id: item.symbol || index,
-        ...item,
-      }));
-      setHoldings(itemsWithId);
+      const data = await api.getAnalyzedHoldings(id);
+      if (requestId !== holdingsRequestRef.current) return;
+      setHoldings(data.results as HoldingsRow[]);
       setLastUpdated(new Date());
       setError('');
     } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : 'Failed to fetch holdings';
-      if (errorMsg.includes('Session expired') || errorMsg.includes('Session not found')) {
-        setError('Session expired. Please restart your session from the Sessions page.');
-      } else {
-        setError(errorMsg);
+      if (requestId !== holdingsRequestRef.current) return;
+      const message = err instanceof Error ? err.message : '';
+      if (isSessionExpired(message)) {
+        setHoldings([]);
+        setWroiTrends(null);
+        setScores(null);
+        setLastUpdated(null);
       }
+      setError(friendlyError(message, 'Failed to fetch holdings'));
     } finally {
-      setLoading(false);
+      if (requestId === holdingsRequestRef.current) setLoading(false);
     }
-  }, [sessionId]);
+  }, []);
+
+  const loadReconciliation = useCallback(
+    async (id: string) => {
+      const requestId = ++reconciliationRequestRef.current;
+      setReconciliationLoading(true);
+      try {
+        const result = await api.getTradeHistoryReconciliation(id);
+        if (requestId !== reconciliationRequestRef.current) return;
+        if (!reconciliationMatchesContext(result, broker, brokerAccount)) {
+          setReconciliation(null);
+          setReconciliationError(
+            'Trade history reconciliation belongs to a different broker account. Refresh to reload.',
+          );
+          return;
+        }
+        setReconciliation(result);
+        setReconciliationError('');
+      } catch (err) {
+        if (requestId !== reconciliationRequestRef.current) return;
+        const message = err instanceof Error ? err.message : '';
+        setReconciliation(null);
+        setReconciliationError(
+          friendlyError(message, 'Trade history reconciliation could not be verified'),
+        );
+      } finally {
+        if (requestId === reconciliationRequestRef.current) setReconciliationLoading(false);
+      }
+    },
+    [broker, brokerAccount],
+  );
+
+  const handleRefresh = useCallback(async () => {
+    if (!sessionId) return;
+    await Promise.all([loadHoldings(sessionId), loadReconciliation(sessionId)]);
+  }, [sessionId, loadHoldings, loadReconciliation]);
 
   useEffect(() => {
+    // Invalidate in-flight requests before clearing account-scoped data.
+    holdingsRequestRef.current += 1;
+    reconciliationRequestRef.current += 1;
     setHoldings([]);
-    setTrades([]);
+    setReconciliation(null);
     setWroiTrends(null);
     setScores(null);
-    setOrderHistory(null);
     setError('');
-    setSearchError(null);
-    if (sessionId) {
-      void fetchHoldings();
-      api.getOrderHistoryStatus(sessionId).then(setOrderHistory).catch(() => setOrderHistory(null));
-    }
-  }, [sessionId, fetchHoldings]);
+    setReconciliationError('');
+    setLastUpdated(null);
+    setLoading(false);
+    setReconciliationLoading(false);
+    if (!sessionId) return;
+    void loadHoldings(sessionId);
+    void loadReconciliation(sessionId);
+  }, [contextKey, sessionId, loadHoldings, loadReconciliation]);
 
   const handleComputeWroiTrend = async () => {
     if (!sessionId) return;
@@ -120,72 +218,21 @@ export default function HoldingsPage() {
     }
   };
 
-  const handleSearchTrades = useCallback(async () => {
-    if (!sessionId || !symbolSearch.trim()) return;
-    setSearchingTrades(true);
-    setSearchError(null);
-    try {
-      const result = await api.getTrades(sessionId, symbolSearch.trim());
-      setTrades(result.trades || []);
-    } catch (err) {
-      setTrades([]);
-      setSearchError(err instanceof Error ? err.message : 'Failed to search trades');
-    } finally {
-      setSearchingTrades(false);
-    }
-  }, [sessionId, symbolSearch]);
-
-  const handleFetchOrderHistory = async () => {
-    if (!sessionId) return;
-    setFetchingOrderHistory(true);
-    setError('');
-    try {
-      const result = await api.fetchOrderHistory(sessionId, orderHistoryDays);
-      setOrderHistory(result);
-      void fetchHoldings();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to fetch order history');
-    } finally {
-      setFetchingOrderHistory(false);
-    }
-  };
-
-  const handleUploadOrderHistory = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (!file || !sessionId) return;
-    setUploadingOrderHistory(true);
-    setError('');
-    try {
-      const result = await api.uploadOrderHistory(sessionId, file);
-      setOrderHistory(result);
-      void fetchHoldings();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to upload order history');
-    } finally {
-      setUploadingOrderHistory(false);
-    }
-    event.target.value = '';
-  };
-
-  const formatDateRange = (from: string, to: string) => {
-    const fromDate = new Date(from);
-    const toDate = new Date(to);
-    const format = (d: Date) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-    return `${format(fromDate)} - ${format(toDate)}`;
-  };
-
-  const broker = sessionInfo?.broker || 'upstox';
-  const isUpstox = broker === 'upstox';
+  const reconciliationIndex = useMemo(
+    () => buildReconciliationIndex(reconciliation),
+    [reconciliation],
+  );
 
   const displayHoldings = useMemo<HoldingDisplayRow[]>(
     () =>
       holdings.map((item) => ({
         ...item,
-        id: (item as any).id ?? item.symbol,
+        id: historyInstrumentKey(item.symbol, item.exchange),
         wroi_trend: wroiTrends?.[item.symbol] ?? 'NA',
         ...(scores?.[item.symbol] || {}),
-      })) as HoldingDisplayRow[],
-    [holdings, wroiTrends, scores],
+        ...deriveHoldingHistory(item, reconciliationIndex, reconciliation != null),
+      })),
+    [holdings, wroiTrends, scores, reconciliationIndex, reconciliation],
   );
 
   const summary = useMemo(() => {
@@ -195,6 +242,55 @@ export default function HoldingsPage() {
     const breakCount = displayHoldings.filter((h) => h.exit_action === 'BREAK').length;
     return { totalHoldings, totalInvested, totalProfit, breakCount };
   }, [displayHoldings]);
+
+  const historySummary = useMemo(() => {
+    if (reconciliation) {
+      return {
+        label: overallHistoryLabel(reconciliation.overall_status),
+        color: overallHistoryColor(reconciliation.overall_status),
+        matchedText:
+          `${reconciliation.matched_holdings} / ${reconciliation.total_holdings} matched`,
+        warnings: reconciliation.warnings,
+        reliability: reconciliation.reliability,
+        hasError: false,
+      };
+    }
+    if (reconciliationError) {
+      return {
+        label: 'Not Verified',
+        color: 'warning' as const,
+        matchedText: null,
+        warnings: [],
+        reliability: null,
+        hasError: true,
+      };
+    }
+    return {
+      label: 'Not Verified',
+      color: 'default' as const,
+      matchedText: null,
+      warnings: [],
+      reliability: null,
+      hasError: false,
+    };
+  }, [reconciliation, reconciliationError]);
+
+  const reconciliationTooltip = useMemo(() => {
+    if (reconciliation) {
+      const lines = [
+        `Coverage: ${reconciliation.matched_holdings} / ${reconciliation.total_holdings} holdings`,
+        `Reliability: ${formatHistoryCode(reconciliation.reliability)}`,
+      ];
+      if (reconciliation.warnings.length > 0) {
+        lines.push(warningTooltipTitle(reconciliation.warnings));
+      }
+      return lines.join('\n');
+    }
+    if (reconciliationError) return reconciliationError;
+    return reconciliationLoading
+      ? 'Checking trade history reconciliation…'
+      : 'Trade history reconciliation is unavailable.';
+  }, [reconciliation, reconciliationError, reconciliationLoading]);
 
   const tableConfig = useMemo(() => {
     const base = tradeTableRegistry.holdings.config;
@@ -226,10 +322,10 @@ export default function HoldingsPage() {
               );
             }
             const color = action === 'HOLD' ? 'success' : action === 'WATCH' ? 'warning' : action === 'REDUCE' ? 'warning' : 'error';
-            const ema = (row as any).ema_score;
-            const vol = (row as any).volume_score;
-            const wroi = (row as any).wroi_score;
-            const total = (row as any).exit_score;
+            const ema = row.ema_score;
+            const vol = row.volume_score;
+            const wroi = row.wroi_score;
+            const total = row.exit_score;
             const breakdown = [ema != null ? `EMA: ${ema}/50` : 'EMA: --', vol != null ? `Volume: ${vol}/30` : 'Volume: --', wroi != null ? `WROI: ${wroi}/20` : 'WROI: --'].join(' • ');
             const summaryText = total != null ? `Total: ${total}/100 → ${action}` : '';
             return (
@@ -240,7 +336,9 @@ export default function HoldingsPage() {
           },
         };
       }
-      if (col.id === 'weighted_roi') return { ...col, formatValue: (v: unknown) => (v != null ? Number(v).toFixed(4) : '-') };
+      if (col.id === 'weighted_roi') {
+        return { ...col, formatValue: (v: unknown) => formatNumber(v, { minimumFractionDigits: 4, maximumFractionDigits: 4 }) };
+      }
       if (col.id === 'wroi_trend') {
         return {
           ...col,
@@ -254,38 +352,59 @@ export default function HoldingsPage() {
           },
         };
       }
-      if (col.id === 'profit') return { ...col, formatValue: (v: unknown) => (v != null ? Number(v).toFixed(0) : '-') };
-      if (col.id === 'profit_pct') return { ...col, formatValue: (v: unknown) => (v != null ? Number(v).toFixed(1) : '-') };
-      if (col.id === 'profit_per_day') return { ...col, formatValue: (v: unknown) => (v != null ? Number(v).toFixed(1) : '-') };
+      if (col.id === 'profit') {
+        return { ...col, formatValue: (v: unknown) => formatCurrency(v, { minimumFractionDigits: 0, maximumFractionDigits: 0 }) };
+      }
+      if (col.id === 'profit_pct') {
+        return { ...col, formatValue: (v: unknown) => formatPercent(v, 1) };
+      }
+      if (col.id === 'profit_per_day') {
+        return { ...col, formatValue: (v: unknown) => formatCurrency(v, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) };
+      }
       if (col.id === 'age') {
         return {
           ...col,
           renderCell: (row: HoldingDisplayRow) => {
-            if (row.age === null && row.age_reason) {
-              let tooltipText = AGE_REASON_MESSAGES[row.age_reason] || row.age_reason;
-              if (row.age_reason === 'trade_qty_mismatch') {
-                if (!row.age_trade_qty || row.age_trade_qty === 0) {
-                  tooltipText = `No trade records found (holding: ${row.age_holding_qty ?? '?'} shares)`;
-                } else {
-                  tooltipText = `Trade qty (${row.age_trade_qty}) ≠ Holding qty (${row.age_holding_qty ?? '?'})`;
-                }
-              }
+            if (row.age == null && row.age_reason) {
+              const tooltipText = getAgeTooltipText(row) || 'Age is unavailable.';
               return (
                 <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 0.5, width: '100%' }}>
                   <span style={{ color: '#999' }}>-</span>
-                  <Tooltip title={tooltipText} arrow>
-                    <InfoOutlined sx={{ fontSize: 16, color: '#999', cursor: 'help' }} />
+                  <Tooltip title={`${tooltipText}\nOpen Trade History`} arrow>
+                    <InfoOutlined
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`${tooltipText}. Open Trade History.`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        navigate('/trade-history');
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault();
+                          navigate('/trade-history');
+                        }
+                      }}
+                      sx={{ fontSize: 16, color: '#999', cursor: 'pointer' }}
+                    />
                   </Tooltip>
                 </Box>
               );
             }
-            return row.age ?? '-';
+            if (row.age == null) return <span style={{ color: '#999' }}>-</span>;
+            return formatNumber(row.age, { maximumFractionDigits: 0 });
           },
         };
       }
-      if (col.id === 'invested') return { ...col, formatValue: (v: unknown) => (v != null ? Number(v).toFixed(0) : '-') };
-      if (col.id === 'average_price') return { ...col, formatValue: (v: unknown) => (v != null ? Number(v).toFixed(1) : '-') };
-      if (col.id === 'last_price') return { ...col, formatValue: (v: unknown) => (v != null ? Number(v).toFixed(2) : '-') };
+      if (col.id === 'invested') {
+        return { ...col, formatValue: (v: unknown) => formatCurrency(v, { minimumFractionDigits: 0, maximumFractionDigits: 0 }) };
+      }
+      if (col.id === 'average_price') {
+        return { ...col, formatValue: (v: unknown) => formatCurrency(v, { minimumFractionDigits: 1, maximumFractionDigits: 1 }) };
+      }
+      if (col.id === 'last_price') {
+        return { ...col, formatValue: (v: unknown) => formatCurrency(v, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) };
+      }
       if (col.id === 'quality') {
         const qualityOptions = Array.from(new Set(holdings.map((h) => h.quality).filter(Boolean))) as string[];
         return { ...col, filterOptions: qualityOptions.map((v) => ({ value: v, label: v })) };
@@ -295,11 +414,49 @@ export default function HoldingsPage() {
           ...col,
           renderCell: (row: HoldingDisplayRow) => {
             if (wroiTrends == null) return <UnpopulatedIcon />;
-            const score = (row as any).exit_score;
+            const score = row.exit_score;
             if (score == null) return <span style={{ color: '#999' }}>-</span>;
             const bg = score >= 80 ? 'rgba(76, 175, 80, 0.15)' : score >= 60 ? 'rgba(255, 193, 7, 0.15)' : score >= 40 ? 'rgba(255, 152, 0, 0.15)' : 'rgba(244, 67, 54, 0.15)';
             const fg = score >= 80 ? '#1b5e20' : score >= 60 ? '#e65100' : score >= 40 ? '#bf360c' : '#b71c1c';
             return <Box sx={{ backgroundColor: bg, color: fg, fontWeight: 600, width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>{score}</Box>;
+          },
+        };
+      }
+      if (col.id === HISTORY_COLUMN_ID) {
+        return {
+          ...col,
+          valueGetter: (row: HoldingDisplayRow) => row.history_status ?? '',
+          filterOptions: HISTORY_STATUS_VALUES.map((value) => ({
+            value,
+            label: symbolHistoryLabel(value),
+          })),
+          renderCell: (row: HoldingDisplayRow) => {
+            if (!row.history_status) {
+              return (
+                <Tooltip
+                  title={reconciliationLoading ? 'Checking trade history reconciliation…' : 'Trade history reconciliation is unavailable.'}
+                  arrow
+                >
+                  <span style={{ color: '#999' }}>-</span>
+                </Tooltip>
+              );
+            }
+            const label = symbolHistoryLabel(row.history_status);
+            return (
+              <Tooltip
+                title={<Box component="span" sx={{ whiteSpace: 'pre-line' }}>{holdingHistoryTooltip(row)}</Box>}
+                arrow
+              >
+                <Chip
+                  label={label}
+                  size="small"
+                  color={symbolHistoryColor(row.history_status)}
+                  variant="outlined"
+                  onClick={() => navigate('/trade-history')}
+                  aria-label={`History ${label}. ${holdingHistoryTooltip(row)}`}
+                />
+              </Tooltip>
+            );
           },
         };
       }
@@ -312,49 +469,8 @@ export default function HoldingsPage() {
       const runtime = runtimeColumns.find((c) => c.id === col.id);
       return runtime ? { ...runtime, ...col, renderCell: runtime.renderCell ?? col.renderCell, formatValue: runtime.formatValue ?? col.formatValue, filterOptions: runtime.filterOptions ?? col.filterOptions } : col;
     });
-    return { ...effective, columns: mergedColumns };
-  }, [uiConfig, wroiTrends, holdings]);
-
-  const renderOrderHistorySummary = () => (
-    <Typography variant="body2" color="text.secondary">
-      Order History:
-      {orderHistory?.available ? (
-        <>
-          {' '}{orderHistory.trade_count} trades • {orderHistory.symbol_count} symbols
-          {orderHistory.date_from && orderHistory.date_to && <> • {formatDateRange(orderHistory.date_from, orderHistory.date_to)}</>}
-        </>
-      ) : (
-        <span> Not fetched</span>
-      )}
-    </Typography>
-  );
-
-  const renderOrderHistoryMeta = () => (
-    <>
-      {orderHistory?.source && <Chip label={orderHistory.source === 'upstox_api' ? 'Upstox' : 'Zerodha CSV'} size="small" sx={{ height: 20, fontSize: '0.7rem' }} />}
-      {orderHistory?.fetched_at && <Typography variant="caption" color="text.secondary">Updated on: {new Date(orderHistory.fetched_at).toLocaleDateString()}</Typography>}
-    </>
-  );
-
-  const renderOrderHistoryControls = () => (
-    <>
-      <TextField type="number" size="small" value={orderHistoryDays} onChange={(e) => setOrderHistoryDays(Math.max(1, parseInt(e.target.value) || 100))} sx={{ width: 70 }} inputProps={{ min: 1, style: { padding: '4px 8px' } }} />
-      {isUpstox ? (
-        <Button variant="contained" size="small" startIcon={fetchingOrderHistory ? <CircularProgress size={16} color="inherit" /> : <SyncIcon />} onClick={handleFetchOrderHistory} disabled={fetchingOrderHistory}>
-          {fetchingOrderHistory ? 'Fetching...' : 'Fetch'}
-        </Button>
-      ) : (
-        <Button variant="contained" component="label" size="small" startIcon={uploadingOrderHistory ? <CircularProgress size={16} color="inherit" /> : <UploadIcon />} disabled={uploadingOrderHistory}>
-          {uploadingOrderHistory ? 'Uploading...' : 'Upload'}
-          <input type="file" accept=".csv" hidden onChange={handleUploadOrderHistory} />
-        </Button>
-      )}
-      <TextField size="small" placeholder="Symbol" value={symbolSearch} onChange={(e) => setSymbolSearch(e.target.value.toUpperCase())} onKeyDown={(e) => e.key === 'Enter' && void handleSearchTrades()} sx={{ width: 120 }} inputProps={{ style: { padding: '4px 8px' } }} />
-      <Button variant="outlined" size="small" onClick={() => void handleSearchTrades()} disabled={searchingTrades || !symbolSearch.trim()}>
-        {searchingTrades ? '...' : 'Search'}
-      </Button>
-    </>
-  );
+    return resolveTradeTableConfig<HoldingDisplayRow>({ ...effective, columns: mergedColumns } as any);
+  }, [uiConfig, wroiTrends, holdings, reconciliationLoading, navigate]);
 
   if (!sessionId) {
     return (
@@ -364,16 +480,84 @@ export default function HoldingsPage() {
     );
   }
 
+  useEffect(() => {
+    setColumnVisibility((prev) => {
+      const next: Record<string, boolean> = {};
+      for (const col of tableConfig.columns) next[col.id] = prev[col.id] ?? col.visible;
+      for (const col of tableConfig.columns) if (col.required) next[col.id] = true;
+      return next;
+    });
+    setSort((prev) => prev ?? tableConfig.defaultSort ?? null);
+    setPageSize((prev) => (tableConfig.allowedPageSizes.includes(prev) ? prev : tableConfig.defaultPageSize));
+  }, [tableConfig]);
+
+  const visibleColumns = useMemo(
+    () => tableConfig.columns
+      .filter((c) => !c.tableHidden)
+      .filter((c) => columnVisibility[c.id] !== false)
+      .sort((a, b) => a.position - b.position),
+    [tableConfig.columns, columnVisibility],
+  );
+  const sortedRows = useMemo(
+    () => applyTradeSort(displayHoldings, sort, tableConfig.columns as any),
+    [displayHoldings, sort, tableConfig.columns],
+  );
+  const pagedRows = useMemo(
+    () => sortedRows.slice(page * pageSize, page * pageSize + pageSize),
+    [sortedRows, page, pageSize],
+  );
+  useEffect(() => { setPage(0); }, [sort, pageSize, sessionId]);
+  useEffect(() => { setPage((p) => Math.min(p, Math.max(0, Math.ceil(sortedRows.length / pageSize) - 1))); }, [sortedRows.length, pageSize]);
+
+  const toggleSort = (field: string) => {
+    const col = tableConfig.columns.find((c) => c.id === field);
+    if (!col?.sortable) return;
+    setSort((prev) => {
+      if (!prev || prev.field !== field) return { field, direction: 'asc' };
+      if (prev.direction === 'asc') return { field, direction: 'desc' };
+      return tableConfig.defaultSort?.field === field ? { field, direction: 'asc' } : null;
+    });
+  };
+
+  const renderCell = (row: HoldingDisplayRow, col: TradeColumnDef<HoldingDisplayRow>) => {
+    if (col.renderCell) return col.renderCell(row);
+    const raw = (row as any)[col.id];
+    if (col.formatValue) return col.formatValue(raw, row);
+    if (raw == null || raw === '') return '-';
+    return String(raw);
+  };
+
   return (
     <TradePageLayout
       header={
         <ResponsivePageHeader
           title="Holdings"
           recordCount={displayHoldings.length}
-          primaryAction={<Button variant="contained" startIcon={<RefreshIcon />} onClick={() => void fetchHoldings()} disabled={loading}>Refresh</Button>}
-          secondaryActions={[
-            { label: computingWroiTrend ? 'Computing...' : 'Calculate Trend', onClick: () => void handleComputeWroiTrend(), icon: <SyncIcon />, disabled: computingWroiTrend },
-          ]}
+          primaryAction={
+            <Tooltip title="Refresh holdings">
+              <span>
+                <IconButton
+                  aria-label="Refresh holdings"
+                  color="primary"
+                  size="small"
+                  onClick={() => void handleRefresh()}
+                  disabled={loading || reconciliationLoading}
+                  sx={{ minWidth: 44, minHeight: 44 }}
+                >
+                  <RefreshIcon />
+                </IconButton>
+              </span>
+            </Tooltip>
+          }
+          actions={
+            <Button
+              variant="text"
+              onClick={() => void handleComputeWroiTrend()}
+              disabled={computingWroiTrend}
+            >
+              {computingWroiTrend ? 'Computing...' : 'Calculate Trend'}
+            </Button>
+          }
         />
       }
       summary={
@@ -385,111 +569,167 @@ export default function HoldingsPage() {
               { label: 'Total Invested', value: `₹${summary.totalInvested.toFixed(0)}` },
               { label: 'Total P/L', value: `${summary.totalProfit >= 0 ? '+' : ''}₹${summary.totalProfit.toFixed(0)}`, tone: summary.totalProfit >= 0 ? 'success' : 'error' },
               { label: 'BREAK', value: summary.breakCount, tone: summary.breakCount > 0 ? 'error' : 'default' },
+              {
+                label: 'Trade History',
+                tone: historySummary.color,
+                value: (
+                  <Tooltip
+                    title={<Box component="span" sx={{ whiteSpace: 'pre-line' }}>{reconciliationTooltip}</Box>}
+                    arrow
+                  >
+                    <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
+                      <Chip
+                        label={historySummary.label}
+                        size="small"
+                        color={historySummary.color}
+                        variant="outlined"
+                        aria-label={`Trade history status ${historySummary.label}. ${reconciliationTooltip}`}
+                      />
+                      {historySummary.matchedText ? (
+                        <Box component="span">{historySummary.matchedText}</Box>
+                      ) : null}
+                      {historySummary.hasError ? (
+                        <Button
+                          size="small"
+                          color="warning"
+                          onClick={() => void handleRefresh()}
+                          disabled={reconciliationLoading}
+                        >
+                          Retry
+                        </Button>
+                      ) : (
+                        <Button size="small" onClick={() => navigate('/trade-history')}>
+                          View
+                        </Button>
+                      )}
+                    </Box>
+                  </Tooltip>
+                ),
+              },
             ]}
           />
         ) : undefined
       }
     >
       {error && <TradeStatusAlert kind="critical" message={error} onClose={() => setError('')} sx={{ mb: 2 }} />}
-      {!orderHistory?.available && <TradeStatusAlert kind="persistent" severity="warning" message="Order history is incomplete. Age/WROI calculations may be unreliable until order history is fetched or uploaded." sx={{ mb: 2 }} />}
-      {lastUpdated && <Typography variant="body2" color="text.secondary" sx={{ mb: 1 }}>Last updated: {lastUpdated.toLocaleTimeString()}</Typography>}
 
-      <Paper sx={{ p: 1.5, mb: 2 }}>
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-          <Box sx={{ display: { xs: 'flex', sm: 'none' }, alignItems: 'center', justifyContent: 'space-between', gap: 1, width: '100%' }}>
-            <Typography variant="body2" color="text.secondary" sx={{ minWidth: 0 }}>
-              Order History:{orderHistory?.available ? ` ${orderHistory.trade_count} trades` : ' Not fetched'}
-            </Typography>
-            <Button size="small" onClick={() => setOrderHistoryExpanded((v) => !v)}>{orderHistoryExpanded ? 'Hide Details' : 'View Details'}</Button>
-          </Box>
-          <Box sx={{ display: { xs: 'none', sm: 'flex' }, alignItems: 'center', gap: 1, flexWrap: 'wrap', width: '100%' }}>
-            {renderOrderHistorySummary()}
-            {renderOrderHistoryMeta()}
-            <Box sx={{ flex: 1 }} />
-            {renderOrderHistoryControls()}
-          </Box>
-          {orderHistoryExpanded && (
-            <Box sx={{ display: { xs: 'flex', sm: 'none' }, flexDirection: 'column', alignItems: 'stretch', gap: 1, width: '100%', pt: 1, borderTop: '1px solid', borderColor: 'divider' }}>
-              <Typography variant="caption" color="text.secondary">
-                {orderHistory?.available ? `${orderHistory.symbol_count} symbols${orderHistory.date_from && orderHistory.date_to ? ` • ${formatDateRange(orderHistory.date_from, orderHistory.date_to)}` : ''}` : 'No order history details available'}
-              </Typography>
-              {renderOrderHistoryMeta()}
-              {renderOrderHistoryControls()}
+
+      {loading ? (
+        <TradeLoadingState message="Loading holdings..." />
+      ) : displayHoldings.length === 0 ? (
+        <TradeEmptyState
+          title="No holdings data"
+          description='No holdings data. Click "Refresh" to fetch holdings from your broker.'
+          action={<Button variant="outlined" size="small" onClick={() => void handleRefresh()}>Refresh</Button>}
+        />
+      ) : isMobile ? (
+        <Box>
+          {pagedRows.map((row) => (
+            <Box key={row.id} sx={{ mb: 1 }}>
+              <MobileHoldingCard
+                holding={row}
+                trendsPopulated={wroiTrends != null}
+                primaryFields={tableConfig.mobilePrimaryFields}
+                detailFields={tableConfig.mobileDetailFields}
+                onOpenTradeHistory={() => navigate('/trade-history')}
+              />
             </Box>
-          )}
-        </Box>
-        {fetchingOrderHistory && <LinearProgress sx={{ mt: 1 }} />}
-        {searchError && <Alert severity="error" sx={{ mt: 1 }} onClose={() => setSearchError(null)}>{searchError}</Alert>}
-        {(trades.length > 0 || (symbolSearch && trades.length === 0 && !searchingTrades)) && (
-          <Box sx={{ mt: 2, pt: 2, borderTop: '1px solid #eee' }}>
-            <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 1 }}>
-              <Typography variant="body2" color="text.secondary">
-                {trades.length > 0 ? `${trades.length} trade${trades.length !== 1 ? 's' : ''} for ${symbolSearch}` : `No trades for ${symbolSearch}${orderHistory?.available ? ' in fetched history' : ''}`}
-              </Typography>
-              <Button size="small" onClick={() => { setSymbolSearch(''); setTrades([]); }} sx={{ minWidth: 'auto', p: 0.5 }}>✕</Button>
-            </Box>
-            {trades.length > 0 && (
-              <Box sx={{ maxHeight: 200, overflow: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.8rem' }}>
-                  <thead><tr style={{ backgroundColor: '#f5f5f5' }}>
-                    <th style={{ padding: '6px', textAlign: 'left', borderBottom: '1px solid #ddd' }}>Date</th>
-                    <th style={{ padding: '6px', textAlign: 'left', borderBottom: '1px solid #ddd' }}>Side</th>
-                    <th style={{ padding: '6px', textAlign: 'right', borderBottom: '1px solid #ddd' }}>Qty</th>
-                    <th style={{ padding: '6px', textAlign: 'right', borderBottom: '1px solid #ddd' }}>Price</th>
-                    <th style={{ padding: '6px', textAlign: 'right', borderBottom: '1px solid #ddd' }}>Value</th>
-                  </tr></thead>
-                  <tbody>
-                    {trades.map((trade, index) => (
-                      <tr key={index} style={{ borderBottom: '1px solid #eee' }}>
-                        <td style={{ padding: '6px' }}>{trade.trade_date || '-'}</td>
-                        <td style={{ padding: '6px', color: trade.side === 'BUY' ? 'green' : 'red' }}>{trade.side}</td>
-                        <td style={{ padding: '6px', textAlign: 'right' }}>{trade.quantity}</td>
-                        <td style={{ padding: '6px', textAlign: 'right' }}>₹{trade.price.toFixed(2)}</td>
-                        <td style={{ padding: '6px', textAlign: 'right' }}>₹{(trade.quantity * trade.price).toFixed(2)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </Box>
-            )}
-          </Box>
-        )}
-      </Paper>
-
-      {orderHistory?.skipped_symbols && orderHistory.skipped_symbols.length > 0 && (
-        <Alert severity="warning" sx={{ mb: 2 }}>Skipped symbols (invalid data): {orderHistory.skipped_symbols.join(', ')}</Alert>
-      )}
-      {orderHistory?.errors && orderHistory.errors.length > 0 && (
-        <Alert severity="info" sx={{ mb: 2 }}>
-          Upload notes: {orderHistory.errors.slice(0, 5).join('; ')}{orderHistory.errors.length > 5 && ` (+${orderHistory.errors.length - 5} more)`}
-        </Alert>
-      )}
-
-      <TradeDataTable<HoldingDisplayRow>
-        config={tableConfig as any}
-        rows={displayHoldings}
-        getRowId={(row) => (row.id ?? row.symbol) as string | number}
-        loading={loading}
-        error={null}
-        onRetry={() => void fetchHoldings()}
-        emptyTitle="No holdings data"
-        emptyDescription='No holdings data. Click "Refresh" to fetch holdings from your broker.'
-        renderMobileCard={(row) => (
-          <MobileHoldingCard
-            holding={row as any}
-            trendsPopulated={wroiTrends != null}
-            primaryFields={tableConfig.mobilePrimaryFields}
-            detailFields={tableConfig.mobileDetailFields}
+          ))}
+          <TablePagination
+            component="div"
+            count={sortedRows.length}
+            page={page}
+            onPageChange={(_, p) => setPage(p)}
+            rowsPerPage={pageSize}
+            onRowsPerPageChange={(e) => { setPageSize(parseInt(e.target.value, 10)); setPage(0); }}
+            rowsPerPageOptions={tableConfig.allowedPageSizes}
           />
-        )}
-      />
+        </Box>
+      ) : (
+        <Paper variant="outlined" sx={{ position: 'relative' }}>
+          <Box
+            sx={{
+              position: 'absolute',
+              top: 0,
+              right: 0,
+              width: 44,
+              height: 40,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              bgcolor: 'background.paper',
+              borderLeft: '1px solid',
+              borderBottom: '1px solid',
+              borderColor: 'divider',
+              zIndex: 3,
+            }}
+          >
+            <TradeColumnSelector
+              config={tableConfig as any}
+              columnVisibility={columnVisibility}
+              onColumnVisibilityChange={(id, visible) => setColumnVisibility((prev) => ({ ...prev, [id]: visible }))}
+              onResetColumns={() => {
+                const next: Record<string, boolean> = {};
+                for (const col of tableConfig.columns) next[col.id] = col.visible;
+                setColumnVisibility(next);
+              }}
+            />
+          </Box>
+          <TableContainer sx={{ overflowX: 'auto' }}>
+            <Table
+              size={tableConfig.density === 'compact' ? 'small' : 'medium'}
+              stickyHeader
+              sx={{ '& .MuiTableCell-head:last-of-type': { paddingRight: '52px' } }}
+            >
+              <TableHead>
+                <TableRow>
+                  {visibleColumns.map((col) => (
+                    <TableCell
+                      key={col.id}
+                      align={col.alignment === 'right' ? 'right' : col.alignment === 'center' ? 'center' : 'left'}
+                      style={col.width ? { width: col.width } : undefined}
+                    >
+                      {col.sortable ? (
+                        <TableSortLabel
+                          active={sort?.field === col.id}
+                          direction={sort?.field === col.id ? sort.direction : 'asc'}
+                          onClick={() => toggleSort(col.id)}
+                        >
+                          {col.label}
+                        </TableSortLabel>
+                      ) : col.label}
+                    </TableCell>
+                  ))}
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {pagedRows.map((row) => (
+                  <TableRow key={row.id} hover>
+                    {visibleColumns.map((col) => (
+                      <TableCell
+                        key={col.id}
+                        align={col.alignment === 'right' ? 'right' : col.alignment === 'center' ? 'center' : 'left'}
+                      >
+                        {renderCell(row, col as TradeColumnDef<HoldingDisplayRow>)}
+                      </TableCell>
+                    ))}
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </TableContainer>
+          <TablePagination
+            component="div"
+            count={sortedRows.length}
+            page={page}
+            onPageChange={(_, p) => setPage(p)}
+            rowsPerPage={pageSize}
+            onRowsPerPageChange={(e) => { setPageSize(parseInt(e.target.value, 10)); setPage(0); }}
+            rowsPerPageOptions={tableConfig.allowedPageSizes}
+          />
+        </Paper>
+      )}
 
-      <Menu anchorEl={actionMenuAnchorEl} open={Boolean(actionMenuAnchorEl)} onClose={() => setActionMenuAnchorEl(null)}>
-        <MenuItem onClick={() => { setActionMenuAnchorEl(null); void handleComputeWroiTrend(); }} disabled={computingWroiTrend}>
-          <ListItemIcon><SyncIcon fontSize="small" /></ListItemIcon>
-          <ListItemText primary={computingWroiTrend ? 'Computing...' : 'Calculate Trend'} />
-        </MenuItem>
-      </Menu>
     </TradePageLayout>
   );
 }

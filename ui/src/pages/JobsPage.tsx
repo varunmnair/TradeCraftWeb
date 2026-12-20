@@ -199,6 +199,7 @@ export default function JobsPage() {
         error={null}
         emptyTitle="No jobs yet"
         emptyDescription="Background jobs will appear here when you generate plans, refresh data, or run other tasks."
+        showFiltersButton={false}
         selectionActions={selectionActions}
         renderMobileCard={(row, selected, toggleSelect) => (
           <Box

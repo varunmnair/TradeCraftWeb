@@ -40,6 +40,10 @@ import {
   RestoreVersionResponse,
   BulkSuggestRevisionResponse,
   BulkApplyRevisionResponse,
+  LifecycleTransitionResult,
+  BulkLifecycleResponse,
+  ActivateStrategyRequest,
+  BulkActivateItem,
   EvaluateStrategyResponse,
   DAEvalResult,
   DABulkEvalResponse,
@@ -47,13 +51,33 @@ import {
   DAConfig,
   ActiveConnectionResponse,
   TradesListResponse,
+  TradeHistoryReconciliation,
   WroiScore,
   CandidateGenerateRequest,
   CandidateGenerateResponse,
   CandidatePlaceResponse,
+  ExitCandidateGenerateRequest,
+  ExitCandidateGenerateResponse,
+  ExitCandidateResult,
+  ExitRevisionConfirmRequest,
+  ExitRevisionConfirmResponse,
+  ExitRevisionReviewRequest,
+  ExitRevisionReviewResponse,
+  ExitSellPlaceRequest,
+  ExitSellPlaceResponse,
+  ExitSellProtectionResponse,
+  ExitTradingType,
   UiPageConfig,
   UiConfigPagesResponse,
   UiPageConfigUpdatePayload,
+  UserTradingSettings,
+  TradingSuitabilityItem,
+  TradingSuitabilityListResponse,
+  CapitalSummary,
+  OpportunityEvaluation,
+  OpportunityBulkEvaluateRequest,
+  OpportunityBulkEvaluateResponse,
+  OpportunityRankingResponse,
 } from '../types';
 import { getDeviceId } from '../utils/deviceId';
 import {
@@ -495,6 +519,10 @@ class ApiClient {
     return this.request<TradesListResponse>(`/holdings/${sessionId}/trades${params}`);
   }
 
+  async getTradeHistoryReconciliation(sessionId: string): Promise<TradeHistoryReconciliation> {
+    return this.request<TradeHistoryReconciliation>(`/trade-history/${sessionId}/reconciliation`);
+  }
+
   async generatePlan(data: PlanGenerateRequest): Promise<JobQueuedResponse> {
     return this.request<JobQueuedResponse>('/plan/generate', {
       method: 'POST',
@@ -557,8 +585,10 @@ class ApiClient {
     return this.request<PlanLatestResponse>(`/risk/${sessionId}/latest`);
   }
 
-  async getGTTOrders(sessionId: string): Promise<GTTOrdersResponse> {
-    return this.request<GTTOrdersResponse>(`/gtt/${sessionId}`);
+  async getGTTOrders(sessionId: string, side: 'BUY' | 'SELL' | 'ALL' = 'BUY'): Promise<GTTOrdersResponse> {
+    return this.request<GTTOrdersResponse>(
+      `/gtt/${encodeURIComponent(sessionId)}?side=${encodeURIComponent(side)}`,
+    );
   }
 
   async previewGTT(data: GTTPreviewRequest): Promise<JobQueuedResponse> {
@@ -601,15 +631,45 @@ class ApiClient {
     });
   }
 
-  async chatWithAI(sessionId: string, message: string, context?: { page?: string; selectedSymbols?: string[] }): Promise<{ response: string; actions?: Array<{ type: string; params: Record<string, unknown> }> }> {
-    return this.request<{ response: string; actions?: Array<{ type: string; params: Record<string, unknown> }> }>('/ai/chat', {
+
+  async listEntryStrategies(state?: 'ACTIVE' | 'BANKED'): Promise<EntryStrategyListResponse> {
+    const qs = state ? `?state=${encodeURIComponent(state)}` : '';
+    return this.request<EntryStrategyListResponse>(`/entry-strategies${qs}`);
+  }
+
+  async bankEntryStrategy(symbol: string, reason?: string): Promise<LifecycleTransitionResult> {
+    return this.request<LifecycleTransitionResult>(`/entry-strategies/${encodeURIComponent(symbol)}/bank`, {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId, message, context }),
+      body: JSON.stringify({ reason }),
     });
   }
 
-  async listEntryStrategies(): Promise<EntryStrategyListResponse> {
-    return this.request<EntryStrategyListResponse>(`/entry-strategies`);
+  async activateEntryStrategy(symbol: string, body: ActivateStrategyRequest): Promise<LifecycleTransitionResult> {
+    return this.request<LifecycleTransitionResult>(`/entry-strategies/${encodeURIComponent(symbol)}/activate`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async reviewEntryStrategy(symbol: string, notes?: string): Promise<LifecycleTransitionResult> {
+    return this.request<LifecycleTransitionResult>(`/entry-strategies/${encodeURIComponent(symbol)}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ notes }),
+    });
+  }
+
+  async bulkBankEntryStrategies(symbols: string[], reason?: string): Promise<BulkLifecycleResponse> {
+    return this.request<BulkLifecycleResponse>(`/entry-strategies/bulk-bank`, {
+      method: 'POST',
+      body: JSON.stringify({ symbols, reason }),
+    });
+  }
+
+  async bulkActivateEntryStrategies(items: BulkActivateItem[]): Promise<BulkLifecycleResponse> {
+    return this.request<BulkLifecycleResponse>(`/entry-strategies/bulk-activate`, {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    });
   }
 
   async updateEntryStrategyField(
@@ -1070,11 +1130,163 @@ class ApiClient {
     return this.request<CandidateGenerateResponse>(`/candidates/${sessionId}/latest`);
   }
 
-  async placeCandidates(sessionId: string, symbols: string[], idempotencyKey?: string): Promise<CandidatePlaceResponse> {
+  async placeCandidates(
+    sessionId: string,
+    symbols: string[],
+    idempotencyKey?: string,
+    candidateKeys?: string[],
+  ): Promise<CandidatePlaceResponse> {
     return this.request<CandidatePlaceResponse>(`/candidates/${sessionId}/place`, {
       method: 'POST',
-      body: JSON.stringify({ symbols, idempotency_key: idempotencyKey }),
+      body: JSON.stringify({
+        symbols,
+        candidate_keys: candidateKeys ?? [],
+        idempotency_key: idempotencyKey,
+      }),
     });
+  }
+
+  // ── Swing Exit Candidates (Phase 1) ────────────────────────────────────────
+
+  async generateExitCandidates(
+    data: ExitCandidateGenerateRequest,
+  ): Promise<ExitCandidateGenerateResponse> {
+    return this.request<ExitCandidateGenerateResponse>('/exit-candidates/generate', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async getLatestExitCandidates(
+    sessionId: string,
+    tradingType: ExitTradingType,
+  ): Promise<ExitCandidateResult> {
+    return this.request<ExitCandidateResult>(
+      `/exit-candidates/${encodeURIComponent(sessionId)}/latest?trading_type=${encodeURIComponent(tradingType)}`,
+    );
+  }
+
+  async placeExitSellGtts(data: ExitSellPlaceRequest): Promise<ExitSellPlaceResponse> {
+    return this.request<ExitSellPlaceResponse>('/exit-candidates/place', {
+      method: 'POST',
+      headers: data.idempotency_key ? { 'Idempotency-Key': data.idempotency_key } : undefined,
+      body: JSON.stringify(data),
+    });
+  }
+
+  async getSellProtection(
+    sessionId: string,
+    brokerConnectionId?: number | null,
+  ): Promise<ExitSellProtectionResponse> {
+    const params = new URLSearchParams({ session_id: sessionId });
+    if (brokerConnectionId !== undefined && brokerConnectionId !== null) {
+      params.set('broker_connection_id', String(brokerConnectionId));
+    }
+    return this.request<ExitSellProtectionResponse>(
+      `/exit-candidates/sell-protection?${params.toString()}`,
+    );
+  }
+
+  async reviewSellRevision(
+    data: ExitRevisionReviewRequest,
+  ): Promise<ExitRevisionReviewResponse> {
+    return this.request<ExitRevisionReviewResponse>('/exit-candidates/review-revision', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  async confirmSellRevision(
+    data: ExitRevisionConfirmRequest,
+  ): Promise<ExitRevisionConfirmResponse> {
+    return this.request<ExitRevisionConfirmResponse>('/exit-candidates/revise', {
+      method: 'POST',
+      headers: data.idempotency_key ? { 'Idempotency-Key': data.idempotency_key } : undefined,
+      body: JSON.stringify(data),
+    });
+  }
+
+  // ── User Trading Settings ─────────────────────────────────────────────────
+
+  async getUserTradingSettings(): Promise<UserTradingSettings> {
+    return this.request<UserTradingSettings>('/user/trading-settings');
+  }
+
+  async updateUserTradingSettings(data: UserTradingSettings): Promise<UserTradingSettings> {
+    return this.request<UserTradingSettings>('/user/trading-settings', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  // ── Trading Suitability ───────────────────────────────────────────────────
+
+  async getTradingSuitability(symbol: string, exchange = 'NSE'): Promise<TradingSuitabilityListResponse> {
+    return this.request<TradingSuitabilityListResponse>(
+      `/trading-suitability/${encodeURIComponent(symbol)}?exchange=${encodeURIComponent(exchange)}`
+    );
+  }
+
+  async getTradingSuitabilityForType(
+    symbol: string,
+    tradingType: string,
+    exchange = 'NSE'
+  ): Promise<TradingSuitabilityItem> {
+    return this.request<TradingSuitabilityItem>(
+      `/trading-suitability/${encodeURIComponent(symbol)}/${encodeURIComponent(tradingType)}?exchange=${encodeURIComponent(exchange)}`
+    );
+  }
+
+  async evaluateSwingSuitability(symbol: string, exchange = 'NSE'): Promise<TradingSuitabilityItem> {
+    return this.request<TradingSuitabilityItem>(
+      `/trading-suitability/${encodeURIComponent(symbol)}/evaluate/swing?exchange=${encodeURIComponent(exchange)}`,
+      { method: 'POST' }
+    );
+  }
+
+  // ?? Trading Capital (Phase 3) ??????????????????????????????????????????
+
+  async getCapitalSummary(sessionId: string): Promise<CapitalSummary> {
+    return this.request<CapitalSummary>(
+      `/trading-capital/summary?session_id=${encodeURIComponent(sessionId)}`
+    );
+  }
+
+  // ?? Opportunities (Phase 3) ????????????????????????????????????????????
+
+  async evaluateOpportunity(
+    symbol: string,
+    sessionId: string,
+    exchange = 'NSE',
+    tradingType = 'SWING'
+  ): Promise<OpportunityEvaluation> {
+    const params = new URLSearchParams({ session_id: sessionId, exchange, trading_type: tradingType });
+    return this.request<OpportunityEvaluation>(
+      `/opportunities/evaluate/${encodeURIComponent(symbol)}?${params.toString()}`
+    );
+  }
+
+  async evaluateOpportunitiesBulk(
+    payload: OpportunityBulkEvaluateRequest,
+    sessionId: string,
+    exchange = 'NSE'
+  ): Promise<OpportunityBulkEvaluateResponse> {
+    const params = new URLSearchParams({ session_id: sessionId, exchange });
+    return this.request<OpportunityBulkEvaluateResponse>(
+      `/opportunities/evaluate-bulk?${params.toString()}`,
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  }
+
+  async rankOpportunities(
+    sessionId: string,
+    tradingType = 'SWING',
+    state = 'BANKED',
+    exchange?: string
+  ): Promise<OpportunityRankingResponse> {
+    const params = new URLSearchParams({ session_id: sessionId, trading_type: tradingType, state });
+    if (exchange) params.set('exchange', exchange);
+    return this.request<OpportunityRankingResponse>(`/opportunities/rank?${params.toString()}`);
   }
 }
 

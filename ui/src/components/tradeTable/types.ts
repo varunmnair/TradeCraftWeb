@@ -5,6 +5,8 @@ export type TradeColumnDataType = 'text' | 'number' | 'date' | 'boolean' | 'cate
 
 export type TradeColumnAlignment = 'left' | 'right' | 'center';
 
+export type TradeColumnSelectorPlacement = 'auto' | 'toolbar' | 'header' | 'hidden';
+
 export type TradeTextFilterOperator = 'contains' | 'equals';
 export type TradeNumberFilterOperator = 'gt' | 'lt' | 'between';
 export type TradeDateFilterOperator = 'before' | 'after' | 'between';
@@ -78,6 +80,8 @@ export interface TradeTableConfig<T extends GridValidRowModel = GridValidRowMode
   selectionEnabled?: boolean;
   mobilePrimaryFields?: string[];
   mobileDetailFields?: string[];
+  /** Where to render the Columns selector. Defaults to auto. */
+  columnSelectorPlacement?: TradeColumnSelectorPlacement;
 }
 
 export interface TradeTableResolvedConfig<T extends GridValidRowModel = GridValidRowModel>
@@ -92,6 +96,7 @@ export interface TradeTableResolvedConfig<T extends GridValidRowModel = GridVali
       | 'selectionEnabled'
       | 'mobilePrimaryFields'
       | 'mobileDetailFields'
+      | 'columnSelectorPlacement'
     >
   > {
   columns: TradeColumnDef<T>[];

@@ -11,9 +11,11 @@ import RegisterPage from './pages/RegisterPage';
 import DashboardPage from './pages/DashboardPage';
 import BrokerAccountsPage from './pages/BrokerAccountsPage';
 import HoldingsPage from './pages/HoldingsPage';
+import TradeHistoryPage from './pages/TradeHistoryPage';
 import BuyEntriesPage from './pages/BuyEntriesPage';
 import EntryStrategiesPage from './pages/EntryStrategiesPage';
 import EntryCandidatesPage from './pages/EntryCandidatesPage';
+import ExitCandidatesPage from './pages/ExitCandidatesPage';
 import StrategyDetailPage from './pages/StrategyDetailPage';
 // Legacy PlanPage removed from navigation; /plan redirects to Entry Strategies.
 import GTTPage from './pages/GTTPage';
@@ -102,6 +104,16 @@ export default function App() {
                   }
                 />
                 <Route
+                  path="/trade-history"
+                  element={
+                    <PrivateRoute>
+                      <Layout>
+                        <TradeHistoryPage />
+                      </Layout>
+                    </PrivateRoute>
+                  }
+                />
+                <Route
                   path="/entries"
                   element={
                     <PrivateRoute>
@@ -127,6 +139,16 @@ export default function App() {
                     <PrivateRoute>
                       <Layout>
                         <EntryCandidatesPage />
+                      </Layout>
+                    </PrivateRoute>
+                  }
+                />
+                <Route
+                  path="/exit-candidates"
+                  element={
+                    <PrivateRoute>
+                      <Layout>
+                        <ExitCandidatesPage />
                       </Layout>
                     </PrivateRoute>
                   }

@@ -7,12 +7,18 @@ interface TradeSelectionToolbarProps {
   selectedIds: Array<string | number>;
   actions: TradeSelectionAction[];
   onClearSelection: () => void;
+  /** Optional page-specific summary rendered alongside the selected count. */
+  summary?: React.ReactNode;
+  /** Show the Clear Selection button. Defaults to true. */
+  showClearSelection?: boolean;
 }
 
 export function TradeSelectionToolbar({
   selectedIds,
   actions,
   onClearSelection,
+  summary,
+  showClearSelection = true,
 }: TradeSelectionToolbarProps) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const count = selectedIds.length;
@@ -38,9 +44,12 @@ export function TradeSelectionToolbar({
         flexWrap: 'wrap',
       }}
     >
-      <Typography variant="body2" sx={{ fontWeight: 600 }}>
-        {count} selected
-      </Typography>
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+        <Typography variant="body2" sx={{ fontWeight: 600 }}>
+          {count} selected
+        </Typography>
+        {summary}
+      </Box>
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
         {primary.map((action) => (
           <Button
@@ -76,9 +85,11 @@ export function TradeSelectionToolbar({
             </Menu>
           </>
         ) : null}
-        <Button size="small" color="inherit" onClick={onClearSelection}>
-          Clear Selection
-        </Button>
+        {showClearSelection ? (
+          <Button size="small" color="inherit" onClick={onClearSelection}>
+            Clear Selection
+          </Button>
+        ) : null}
       </Box>
     </Paper>
   );

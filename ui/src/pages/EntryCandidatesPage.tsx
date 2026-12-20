@@ -19,7 +19,9 @@ import {
   FormControlLabel,
   IconButton,
   Tooltip,
-  Collapse,
+  LinearProgress,
+  Tab,
+  Tabs,
   useMediaQuery,
   useTheme,
 } from '@mui/material';
@@ -27,10 +29,6 @@ import {
   Refresh as RefreshIcon,
   PlayArrow as GenerateIcon,
   ShoppingCart as PlaceIcon,
-  ExpandMore as ExpandMoreIcon,
-  ExpandLess as ExpandLessIcon,
-  Warning as WarningIcon,
-  CheckCircle as CheckIcon,
   Info as InfoIcon,
 } from '@mui/icons-material';
 import { api } from '../api/client';
@@ -41,7 +39,7 @@ import {
   PlaceOrderResult,
 } from '../types';
 import { useSession } from '../context/SessionContext';
-import { useJobs } from '../context/JobsContext';
+import { useJobRunner } from '../hooks/useJobRunner';
 import PlaceOrdersDialog from '../components/PlaceOrdersDialog';
 import { MobileEntryCandidateCard } from '../components/candidates/MobileEntryCandidateCard';
 import { MobileSkippedCandidateCard } from '../components/candidates/MobileSkippedCandidateCard';
@@ -63,14 +61,28 @@ import {
 import { newPlacementKey } from '../utils/placementIdempotency';
 import { TradePageLayout } from '../components/TradePageLayout';
 import { ResponsivePageHeader } from '../components/ResponsivePageHeader';
-import { TradeTableToolbar } from '../components/tradeTable/TradeTableToolbar';
-import { TradeMobileFilterDialog } from '../components/tradeTable/TradeMobileFilterDialog';
+import { TradeColumnSelector } from '../components/tradeTable/TradeColumnSelector';
+
 import { resolveTradeTableConfig, getFilterableColumns } from '../components/tradeTable/config';
 import { applyTradeFilters, applyTradeSort } from '../components/tradeTable/tableState';
 import type { TradeColumnDef, TradeFilterRule, TradeSortState } from '../components/tradeTable/types';
 import { tradeTableRegistry } from '../config/tradeTableRegistry';
 import { uiPageConfigToTradeTableConfig, useUiPageConfig } from '../hooks/useUiPageConfig';
 
+
+type CandidateTab = 'CANDIDATES' | 'SKIPPED';
+type CandidateStatusFilter = 'ALL' | 'READY' | 'WARNING' | 'REVIEW';
+
+const STATUS_FILTER_OPTIONS: Array<{
+  key: CandidateStatusFilter;
+  label: string;
+  color: 'primary' | 'success' | 'warning' | 'info';
+}> = [
+  { key: 'ALL', label: 'All', color: 'primary' },
+  { key: 'READY', label: 'Ready', color: 'success' },
+  { key: 'WARNING', label: 'Warning', color: 'warning' },
+  { key: 'REVIEW', label: 'Review', color: 'info' },
+];
 
 function DeltaChip({ cmp, entry }: { cmp: number | null; entry: number | null }) {
   if (cmp == null || entry == null || entry === 0) return <Typography variant="body2" color="text.secondary">—</Typography>;
@@ -89,32 +101,30 @@ function DeltaChip({ cmp, entry }: { cmp: number | null; entry: number | null })
 
 export default function EntryCandidatesPage() {
   const { sessionId } = useSession();
-  const { trackJob } = useJobs();
   const [data, setData] = useState<CandidateGenerateResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [generating, setGenerating] = useState(false);
   const [error, setError] = useState('');
+  const [tab, setTab] = useState<CandidateTab>('CANDIDATES');
+  // Stores candidateKey(candidate) values so DA1/DA2 can be selected independently.
   const [selected, setSelected] = useState<string[]>([]);
   const [reviewDialogOpen, setReviewDialogOpen] = useState(false);
   const [placing, setPlacing] = useState(false);
   const [placeResults, setPlaceResults] = useState<PlaceOrderResult[] | null>(null);
-  const [skippedOpen, setSkippedOpen] = useState(false);
   const [existingOrderSymbols, setExistingOrderSymbols] = useState<Set<string>>(new Set());
   const [hideWithOrders, setHideWithOrders] = useState(false);
   const [strategyFilter, setStrategyFilter] = useState('ALL');
-  const [statusFilter, setStatusFilter] = useState('ALL');
+  const [statusFilter, setStatusFilter] = useState<CandidateStatusFilter>('ALL');
   const [sortBy, setSortBy] = useState<CandidateSort | null>(null);
   const placingRef = useRef(false);
 
   // Admin UI config integration
   const { config: uiConfig } = useUiPageConfig('entry_candidates');
   const [filters, setFilters] = useState<TradeFilterRule[]>([]);
-  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+
   const [columnVisibility, setColumnVisibility] = useState<Record<string, boolean>>({});
 
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down('sm'));
-  const busy = generating || placing || loading;
 
   const fetchCandidates = useCallback(async () => {
     if (!sessionId) return;
@@ -123,6 +133,10 @@ export default function EntryCandidatesPage() {
     try {
       const result = await api.getLatestCandidates(sessionId);
       setData(result);
+      const availableKeys = new Set(
+        result.candidates.map((candidate) => candidateKey(candidate)),
+      );
+      setSelected((previous) => previous.filter((key) => availableKeys.has(key)));
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to load candidates';
       setError(msg);
@@ -131,12 +145,30 @@ export default function EntryCandidatesPage() {
     }
   }, [sessionId]);
 
+  const {
+    isRunning: jobRunning,
+    errorMessage: jobErrorMessage,
+    jobProgress,
+    run: runJob,
+    reset: resetJob,
+  } = useJobRunner({
+    onSuccess: async () => {
+      setTab('CANDIDATES');
+      await fetchCandidates();
+    },
+    onError: (message) => setError(message),
+  });
+  const busy = jobRunning || placing || loading;
+
   useEffect(() => {
+    resetJob();
     setData(null);
     setSelected([]);
     setExistingOrderSymbols(new Set());
     setError('');
     setPlaceResults(null);
+    setTab('CANDIDATES');
+    setStatusFilter('ALL');
     if (!sessionId) return;
     fetchCandidates();
     api.getGTTOrders(sessionId).then(resp => {
@@ -147,43 +179,44 @@ export default function EntryCandidatesPage() {
       }
       setExistingOrderSymbols(symbols);
     }).catch(() => {});
-  }, [sessionId, fetchCandidates]);
+  }, [sessionId, fetchCandidates, resetJob]);
 
-  const handleGenerate = async () => {
-    if (!sessionId) return;
-    setGenerating(true);
+  const handleGenerate = () => {
+    if (!sessionId || jobRunning) return;
     setError('');
-    try {
-      const resp = await api.generateCandidates(sessionId);
-      trackJob(resp.job_id);
-      // Poll for result after a delay
-      setTimeout(() => fetchCandidates(), 5000);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to queue generation');
-    } finally {
-      setGenerating(false);
-    }
+    void runJob(() => api.generateCandidates(sessionId));
   };
+
+  const displayError = error || (jobRunning ? '' : jobErrorMessage);
 
   const handleSelectAll = (checked: boolean) => {
     if (!data) return;
     if (checked) {
-      setSelected(data.candidates.filter(c => c.is_selectable).map(c => c.symbol));
+      setSelected(
+        data.candidates
+          .filter((candidate) =>
+            canSelectCandidate(
+              candidate,
+              existingOrderSymbols.has(candidate.symbol.toUpperCase()),
+            ),
+          )
+          .map((candidate) => candidateKey(candidate)),
+      );
     } else {
       setSelected([]);
     }
   };
 
-  const handleSelect = (symbol: string) => {
-    const candidate = data?.candidates.find((item) => item.symbol === symbol);
+  const handleSelect = (key: string) => {
+    const candidate = data?.candidates.find((item) => candidateKey(item) === key);
     if (
       !candidate ||
-      !canSelectCandidate(candidate, existingOrderSymbols.has(symbol.toUpperCase()))
+      !canSelectCandidate(candidate, existingOrderSymbols.has(candidate.symbol.toUpperCase()))
     ) {
       return;
     }
     setSelected(prev =>
-      prev.includes(symbol) ? prev.filter(s => s !== symbol) : [...prev, symbol]
+      prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key]
     );
   };
 
@@ -196,7 +229,7 @@ export default function EntryCandidatesPage() {
           candidate.status === 'READY' &&
           canSelectCandidate(candidate, hasOrder)
         ) {
-          next.add(candidate.symbol);
+          next.add(candidateKey(candidate));
         }
       }
       return [...next];
@@ -226,13 +259,20 @@ export default function EntryCandidatesPage() {
 
   const handleConfirmPlace = async () => {
     if (!sessionId || selected.length === 0 || placingRef.current) return;
+    const selectedCandidates = (data?.candidates ?? []).filter((candidate) =>
+      selected.includes(candidateKey(candidate)),
+    );
+    if (selectedCandidates.length === 0) return;
+    const symbols = [...new Set(selectedCandidates.map((candidate) => candidate.symbol))];
+
     placingRef.current = true;
     setPlacing(true);
     try {
       const result = await api.placeCandidates(
         sessionId,
-        selected,
+        symbols,
         newPlacementKey('candidates'),
+        selected,
       );
       setPlaceResults(result.results);
       if (result.errors.length > 0) {
@@ -256,6 +296,14 @@ export default function EntryCandidatesPage() {
   const summary = data?.summary;
   const candidates = data?.candidates ?? [];
   const skipped = data?.skipped ?? [];
+  const candidateCount = summary?.total ?? candidates.length;
+  const skippedCount = summary?.skipped ?? skipped.length;
+  const statusCounts: Record<CandidateStatusFilter, number> = useMemo(() => ({
+    ALL: candidates.length,
+    READY: candidates.filter((candidate) => candidate.status === 'READY').length,
+    WARNING: candidates.filter((candidate) => candidate.status === 'WARNING').length,
+    REVIEW: candidates.filter((candidate) => candidate.status === 'REVIEW').length,
+  }), [candidates]);
 
   const tableConfig = useMemo(() => {
     const base = tradeTableRegistry.entry_candidates.config;
@@ -321,8 +369,7 @@ export default function EntryCandidatesPage() {
     let list = filteredCandidates.filter(
       c => strategyFilter === 'ALL' || c.strategy_type === strategyFilter,
     );
-    if (statusFilter === 'SKIPPED') list = [];
-    else if (statusFilter !== 'ALL') list = list.filter(c => c.status === statusFilter);
+    if (statusFilter !== 'ALL') list = list.filter(c => c.status === statusFilter);
     return list;
   }, [filteredCandidates, strategyFilter, statusFilter]);
 
@@ -336,12 +383,7 @@ export default function EntryCandidatesPage() {
   const configFilteredCandidates = useMemo(() => applyTradeFilters(domainFilteredCandidates as any, filters, tableConfig.columns as any) as NormalizedCandidate[], [domainFilteredCandidates, filters, tableConfig.columns]);
   const visibleCandidates = useMemo(() => applyTradeSort(configFilteredCandidates as any, configSort, tableConfig.columns as any) as NormalizedCandidate[], [configFilteredCandidates, configSort, tableConfig.columns]);
 
-  const visibleSkipped = useMemo(() => {
-    if (statusFilter !== 'ALL' && statusFilter !== 'SKIPPED') return [];
-    return skipped.filter(
-      s => strategyFilter === 'ALL' || s.strategy_type === strategyFilter,
-    );
-  }, [skipped, strategyFilter, statusFilter]);
+  const visibleSkipped = useMemo(() => skipped, [skipped]);
 
   const selectableCount = visibleCandidates.filter(c => c.is_selectable && !existingOrderSymbols.has(c.symbol.toUpperCase())).length;
 
@@ -349,7 +391,7 @@ export default function EntryCandidatesPage() {
     () =>
       candidates.filter(
         c =>
-          selected.includes(c.symbol) &&
+          selected.includes(candidateKey(c)) &&
           c.is_selectable &&
           c.side === 'BUY' &&
           !existingOrderSymbols.has(c.symbol.toUpperCase()),
@@ -367,16 +409,6 @@ export default function EntryCandidatesPage() {
       header={
         <ResponsivePageHeader
           title="Entry Candidates"
-          primaryAction={
-            <Button
-              variant="contained"
-              startIcon={generating ? <CircularProgress size={16} /> : <GenerateIcon />}
-              onClick={handleGenerate}
-              disabled={generating || !sessionId}
-            >
-              {generating ? 'Generating...' : 'Generate Candidates'}
-            </Button>
-          }
           actions={
             <Tooltip title="Refresh">
               <IconButton onClick={fetchCandidates} disabled={loading}>
@@ -388,63 +420,89 @@ export default function EntryCandidatesPage() {
       }
     >
 
-      {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError('')}>{error}</Alert>}
-
-      {/* Summary Bar */}
-      {summary && (
-        <Paper
-          sx={{
-            p: 2,
-            mb: 2,
-            display: 'flex',
-            gap: { xs: 1, sm: 3 },
-            alignItems: 'center',
-            flexWrap: { xs: 'wrap', sm: 'nowrap' },
-          }}
+      <Paper variant="outlined" sx={{ mb: 1.5 }}>
+        <Tabs
+          value={tab}
+          onChange={(_, value: CandidateTab) => setTab(value)}
+          variant={isMobile ? 'fullWidth' : 'standard'}
         >
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-            <InfoIcon fontSize="small" color="action" />
-            <Typography variant="body2" color="text.secondary">
-              Total
-            </Typography>
-            <Typography variant="body2" fontWeight={700}>{summary.total}</Typography>
+          <Tab value="CANDIDATES" label={`Candidate Symbols (${candidateCount})`} />
+          <Tab value="SKIPPED" label={`Skipped Symbols (${skippedCount})`} />
+        </Tabs>
+      </Paper>
+
+      <Paper variant="outlined" sx={{ p: 1.25, mb: 1.5 }}>
+        {tab === 'CANDIDATES' ? (
+          <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', flexWrap: 'wrap' }}>
+            <Button
+              variant="contained"
+              size="small"
+              startIcon={jobRunning ? <CircularProgress size={16} /> : <GenerateIcon />}
+              onClick={handleGenerate}
+              disabled={jobRunning || !sessionId || placing}
+            >
+              {jobRunning ? 'Generating...' : 'Generate Candidates'}
+            </Button>
+            <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center' }}>
+              {STATUS_FILTER_OPTIONS.map((option) => {
+                const active = statusFilter === option.key;
+                return (
+                  <Chip
+                    key={option.key}
+                    label={`${option.label} (${statusCounts[option.key]})`}
+                    clickable
+                    size="small"
+                    color={active ? option.color : 'default'}
+                    variant={active ? 'filled' : 'outlined'}
+                    onClick={() => setStatusFilter(option.key)}
+                    aria-pressed={active}
+                  />
+                );
+              })}
+            </Box>
+            <Box sx={{ flex: 1 }} />
+            <FormControlLabel
+              control={
+                <Switch
+                  size="small"
+                  checked={hideWithOrders}
+                  onChange={(e) => setHideWithOrders(e.target.checked)}
+                />
+              }
+              label="Hide Active Orders"
+              sx={{ mr: 0 }}
+            />
           </Box>
-          <Chip icon={<CheckIcon />} label={`${summary.ready} Ready`} size="small" color="success" variant="outlined" />
-          <Chip icon={<WarningIcon />} label={`${summary.warning} Warning`} size="small" color="warning" variant="outlined" />
-          {summary.review > 0 && (
-            <Chip label={`${summary.review} Review`} size="small" color="info" variant="outlined" />
-          )}
-          {summary.skipped > 0 && (
-            <Chip label={`${summary.skipped} Skipped`} size="small" color="default" variant="outlined" />
-          )}
-          <Box sx={{ flex: 1 }} />
+        ) : (
           <Typography variant="body2" color="text.secondary">
-            Capital required:{' '}
-            <Typography component="span" variant="body2" fontWeight={700}>
-              {fmtCurrency(summary.capital_required)}
-            </Typography>
+            Symbols skipped during the last candidate generation.
           </Typography>
-          {data?.generated_at && (
-            <Typography variant="caption" color="text.secondary">
-              Generated {new Date(data.generated_at).toLocaleTimeString()}
-            </Typography>
-          )}
-          <FormControlLabel
-            control={
-              <Switch
-                size="small"
-                checked={hideWithOrders}
-                onChange={(e) => setHideWithOrders(e.target.checked)}
-              />
-            }
-            label="Hide stocks with active orders"
-            sx={{ ml: 1 }}
+        )}
+      </Paper>
+
+      {jobRunning ? (
+        <Box sx={{ mb: 2 }} aria-live="polite">
+          <LinearProgress
+            variant={jobProgress > 0 ? 'determinate' : 'indeterminate'}
+            value={Math.min(100, Math.max(0, jobProgress))}
+            sx={{ height: 6, borderRadius: 3 }}
           />
-        </Paper>
-      )}
+          <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.75 }}>
+            {jobProgress > 0
+              ? `Generating entry candidates… ${Math.round(Math.min(100, Math.max(0, jobProgress)))}%`
+              : 'Generating entry candidates…'}
+          </Typography>
+        </Box>
+      ) : null}
+
+      {displayError ? (
+        <Alert severity="error" sx={{ mb: 2 }} onClose={() => { setError(''); resetJob(); }}>
+          {displayError}
+        </Alert>
+      ) : null}
 
       {/* Toolbar */}
-      {selected.length > 0 && (
+      {tab === 'CANDIDATES' && selected.length > 0 && (
         <Paper
           sx={{
             p: 1,
@@ -474,30 +532,13 @@ export default function EntryCandidatesPage() {
         </Paper>
       )}
 
-      {isMobile && (
+      {isMobile && tab === 'CANDIDATES' && (
         <>
-          <TradeTableToolbar
-            config={tableConfig}
-            search=""
-            onSearchChange={() => {}}
-            activeFilterCount={filters.length}
-            onClearFilters={() => setFilters([])}
-            onOpenMobileFilters={() => setMobileFiltersOpen(true)}
-            columnVisibility={columnVisibility}
-            onColumnVisibilityChange={(id, visible) => setColumnVisibility((prev) => ({ ...prev, [id]: visible }))}
-            onResetColumns={() => {
-              const next: Record<string, boolean> = {};
-              for (const col of tableConfig.columns) next[col.id] = col.visible;
-              for (const col of tableConfig.columns) if (col.required) next[col.id] = true;
-              setColumnVisibility(next);
-            }}
-            mobile
-          />
           <CandidateMobileControls
             strategyFilter={strategyFilter}
             statusFilter={statusFilter}
             onStrategyFilterChange={setStrategyFilter}
-            onStatusFilterChange={setStatusFilter}
+            onStatusFilterChange={(value) => setStatusFilter(value as CandidateStatusFilter)}
             sortBy={sortBy}
             onSort={handleSort}
             onSelectReady={handleSelectReady}
@@ -510,12 +551,12 @@ export default function EntryCandidatesPage() {
         </>
       )}
 
-      {/* Candidates Table */}
+      {/* Candidate / skipped results */}
       {loading ? (
         <Box sx={{ display: 'flex', justifyContent: 'center', py: 6 }}>
           <CircularProgress />
         </Box>
-      ) : visibleCandidates.length === 0 && visibleSkipped.length === 0 ? (
+      ) : tab === 'CANDIDATES' && visibleCandidates.length === 0 ? (
         <Paper sx={{ p: 4, textAlign: 'center' }}>
           <Typography variant="body1" color="text.secondary">
             {hideWithOrders
@@ -525,53 +566,65 @@ export default function EntryCandidatesPage() {
                 : 'No candidates generated yet. Click Generate Candidates to start.'}
           </Typography>
         </Paper>
+      ) : tab === 'SKIPPED' && visibleSkipped.length === 0 ? (
+        <Paper sx={{ p: 4, textAlign: 'center' }}>
+          <Typography variant="body1" color="text.secondary">
+            No symbols were skipped during the last generation.
+          </Typography>
+        </Paper>
       ) : isMobile ? (
         <Box>
-          {visibleCandidates.map((candidate) => (
-            <MobileEntryCandidateCard
-              key={candidateKey(candidate)}
-              candidate={candidate}
-              hasActiveOrder={existingOrderSymbols.has(candidate.symbol.toUpperCase())}
-              selected={selected.includes(candidate.symbol)}
-              disabled={busy}
-              onToggle={handleSelect}
-            />
-          ))}
-          {visibleSkipped.length > 0 && (
-            <Box sx={{ mt: 2 }}>
-              <Typography variant="subtitle2" sx={{ fontWeight: 700, mb: 1 }}>
-                Skipped Symbols ({visibleSkipped.length})
-              </Typography>
-              {visibleSkipped.map((item) => (
+          {tab === 'CANDIDATES'
+            ? visibleCandidates.map((candidate) => (
+                <MobileEntryCandidateCard
+                  key={candidateKey(candidate)}
+                  candidate={candidate}
+                  hasActiveOrder={existingOrderSymbols.has(candidate.symbol.toUpperCase())}
+                  selected={selected.includes(candidateKey(candidate))}
+                  disabled={busy}
+                  onToggle={handleSelect}
+                />
+              ))
+            : visibleSkipped.map((item, idx) => (
                 <MobileSkippedCandidateCard
-                  key={`${item.symbol}-${item.reason_code}`}
+                  key={`${item.symbol}-${item.strategy_type}-${item.reason_code}-${item.level_or_leg || 'na'}-${idx}`}
                   skipped={item}
                 />
               ))}
-            </Box>
-          )}
         </Box>
-      ) : (
-        <Paper sx={{ mb: 2 }}>
-          <TradeTableToolbar
-            config={tableConfig}
-            search=""
-            onSearchChange={() => {}}
-            activeFilterCount={filters.length}
-            onClearFilters={() => setFilters([])}
-            onOpenMobileFilters={() => setMobileFiltersOpen(true)}
-            columnVisibility={columnVisibility}
-            onColumnVisibilityChange={(id, visible) => setColumnVisibility((prev) => ({ ...prev, [id]: visible }))}
-            onResetColumns={() => {
-              const next: Record<string, boolean> = {};
-              for (const col of tableConfig.columns) next[col.id] = col.visible;
-              for (const col of tableConfig.columns) if (col.required) next[col.id] = true;
-              setColumnVisibility(next);
+      ) : tab === 'CANDIDATES' ? (
+        <Paper sx={{ mb: 2, position: 'relative' }}>
+          <Box
+            sx={{
+              position: 'absolute',
+              top: 0,
+              right: 0,
+              width: 44,
+              height: 40,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              bgcolor: 'background.paper',
+              borderLeft: '1px solid',
+              borderBottom: '1px solid',
+              borderColor: 'divider',
+              zIndex: 3,
             }}
-            mobile={false}
-          />
-          <TableContainer>
-          <Table size="small">
+          >
+            <TradeColumnSelector
+              config={tableConfig as any}
+              columnVisibility={columnVisibility}
+              onColumnVisibilityChange={(id, visible) => setColumnVisibility((prev) => ({ ...prev, [id]: visible }))}
+              onResetColumns={() => {
+                const next: Record<string, boolean> = {};
+                for (const col of tableConfig.columns) next[col.id] = col.visible;
+                for (const col of tableConfig.columns) if (col.required) next[col.id] = true;
+                setColumnVisibility(next);
+              }}
+            />
+          </Box>
+          <TableContainer sx={{ overflowX: 'auto' }}>
+          <Table size="small" sx={{ '& .MuiTableCell-head:last-of-type': { paddingRight: '52px' } }}>
             <TableHead>
               <TableRow>
                 <TableCell padding="checkbox">
@@ -606,11 +659,11 @@ export default function EntryCandidatesPage() {
             </TableHead>
             <TableBody>
               {visibleCandidates.map((c) => {
-                const isSelected = selected.includes(c.symbol);
+                const isSelected = selected.includes(candidateKey(c));
                 const hasOrder = existingOrderSymbols.has(c.symbol.toUpperCase());
                 return (
                   <TableRow
-                    key={c.symbol}
+                    key={candidateKey(c)}
                     hover
                     selected={isSelected}
                     sx={{ opacity: c.is_selectable && !hasOrder ? 1 : 0.6 }}
@@ -618,17 +671,17 @@ export default function EntryCandidatesPage() {
                     <TableCell padding="checkbox">
                       <Checkbox
                         checked={isSelected}
-                        onChange={() => handleSelect(c.symbol)}
+                        onChange={() => handleSelect(candidateKey(c))}
                         disabled={!c.is_selectable || hasOrder}
                       />
                     </TableCell>
                     {visibleColumns.map((col) => {
                       const align = col.alignment ?? (col.dataType === 'number' ? 'right' : col.dataType === 'boolean' ? 'center' : 'left');
                       if (col.id === 'symbol') {
+                        const displaySymbol = String(c.symbol || '').replace(/^(NSE|BSE|NFO|MCX|BFO|CDS):\s*/i, '').trim();
                         return (
                           <TableCell key={col.id} align={align}>
-                            <Typography variant="body2" fontWeight={600}>{c.symbol}</Typography>
-                            {c.exchange && <Typography variant="caption" color="text.secondary">{c.exchange}</Typography>}
+                            <Typography variant="body2" fontWeight={600}>{displaySymbol}</Typography>
                           </TableCell>
                         );
                       }
@@ -715,88 +768,65 @@ export default function EntryCandidatesPage() {
           </Table>
           </TableContainer>
         </Paper>
-      )}
-
-      {/* Skipped Section */}
-      {!isMobile && visibleSkipped.length > 0 && (
-        <Paper sx={{ mt: 2 }}>
-          <Box
-            sx={{ display: 'flex', alignItems: 'center', cursor: 'pointer', p: 1.5 }}
-            onClick={() => setSkippedOpen(!skippedOpen)}
-          >
-            <Typography variant="subtitle2" sx={{ flex: 1 }}>
-              Skipped Symbols ({visibleSkipped.length})
-            </Typography>
-            <IconButton size="small">
-              {skippedOpen ? <ExpandLessIcon /> : <ExpandMoreIcon />}
-            </IconButton>
-          </Box>
-          <Collapse in={skippedOpen}>
-            <TableContainer>
-              <Table size="small">
-                <TableHead>
-                  <TableRow>
-                    <TableCell>Symbol</TableCell>
-                    <TableCell>Strategy</TableCell>
-                    <TableCell>Reason</TableCell>
-                    <TableCell>Suggested Action</TableCell>
-                    <TableCell align="right">CMP</TableCell>
-                  </TableRow>
-                </TableHead>
-                <TableBody>
-                  {visibleSkipped.map((s) => (
-                    <TableRow key={`${s.symbol}-${s.reason_code}`}>
-                      <TableCell>
-                        <Typography variant="body2" fontWeight={600}>{s.symbol}</Typography>
-                      </TableCell>
-                      <TableCell>
-                        <Chip
-                          label={strategyLabel[s.strategy_type] ?? s.strategy_type}
-                          size="small"
-                          variant="outlined"
-                        />
-                      </TableCell>
-                      <TableCell>
-                        <Typography variant="body2">{s.reason_message}</Typography>
-                        {s.technical_details && (
-                          <Typography variant="caption" color="text.secondary" display="block">
-                            {s.technical_details}
-                          </Typography>
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        <Typography variant="body2" color="text.secondary">
-                          {s.suggested_action}
+      ) : (
+        <Paper sx={{ mb: 2 }}>
+          <TableContainer>
+            <Table size="small">
+              <TableHead>
+                <TableRow>
+                  <TableCell>Symbol</TableCell>
+                  <TableCell>Strategy</TableCell>
+                  <TableCell>Reason</TableCell>
+                  <TableCell>Suggested Action</TableCell>
+                  <TableCell align="right">CMP</TableCell>
+                </TableRow>
+              </TableHead>
+              <TableBody>
+                {visibleSkipped.map((s, idx) => (
+                  <TableRow key={`${s.symbol}-${s.strategy_type}-${s.reason_code}-${s.level_or_leg || 'na'}-${idx}`}>
+                    <TableCell>
+                      <Typography variant="body2" fontWeight={600}>{s.symbol}</Typography>
+                    </TableCell>
+                    <TableCell>
+                      <Chip
+                        label={strategyLabel[s.strategy_type] ?? s.strategy_type}
+                        size="small"
+                        variant="outlined"
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <Typography variant="body2">{s.reason_message}</Typography>
+                      {s.technical_details && (
+                        <Typography variant="caption" color="text.secondary" display="block">
+                          {s.technical_details}
                         </Typography>
-                      </TableCell>
-                      <TableCell align="right">
-                        <Typography variant="body2">{fmtCurrency(s.cmp)}</Typography>
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </TableContainer>
-          </Collapse>
+                      )}
+                    </TableCell>
+                    <TableCell>
+                      <Typography variant="body2" color="text.secondary">
+                        {s.suggested_action}
+                      </Typography>
+                    </TableCell>
+                    <TableCell align="right">
+                      <Typography variant="body2">{fmtCurrency(s.cmp)}</Typography>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </TableContainer>
         </Paper>
       )}
-      <MobileOrderActionBar
-        count={selectedOrderCandidates.length}
-        total={selectedOrderTotal}
-        disabled={busy}
-        onReview={handleOpenReview}
-        onClear={() => setSelected([])}
-      />
+      {tab === 'CANDIDATES' ? (
+        <MobileOrderActionBar
+          count={selectedOrderCandidates.length}
+          total={selectedOrderTotal}
+          disabled={busy}
+          onReview={handleOpenReview}
+          onClear={() => setSelected([])}
+        />
+      ) : null}
 
-      <TradeMobileFilterDialog
-        open={mobileFiltersOpen}
-        onClose={() => setMobileFiltersOpen(false)}
-        columns={filterableColumns}
-        rows={domainFilteredCandidates as any}
-        filters={filters}
-        onApply={(next) => { setFilters(next); setMobileFiltersOpen(false); }}
-        onClear={() => { setFilters([]); setMobileFiltersOpen(false); }}
-      />
 
       {/* Place Orders Dialog */}
       <PlaceOrdersDialog
@@ -804,7 +834,7 @@ export default function EntryCandidatesPage() {
         onClose={handleCloseDialog}
         onConfirm={handleConfirmPlace}
         candidates={candidates}
-        selected={selected}
+        selectedKeys={selected}
         results={placeResults}
         placing={placing}
       />

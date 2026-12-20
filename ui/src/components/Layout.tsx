@@ -29,17 +29,18 @@ import {
   Checklist as CandidatesIcon,
   Dashboard as DashboardIcon,
   Help as HelpIcon,
+  History as TradeHistoryIcon,
   Logout as LogoutIcon,
   MoreVert as MoreVertIcon,
   Notifications as GttIcon,
   PowerSettingsNew as PowerIcon,
+  TrendingDown as ExitCandidatesIcon,
   Work as JobsIcon,
 } from '@mui/icons-material';
 import { useAuth } from '../context/AuthContext';
 import { useSession } from '../context/SessionContext';
 import { useBrokerSessionOrchestrator } from '../context/BrokerSessionContext';
 import { JobMonitor } from './JobMonitor';
-import { AIChatPanel, AIFloatingButton } from './AIChatPanel';
 import { HelpPanel } from './HelpPanel';
 import { MobileNavigation } from './MobileNavigation';
 import { ResponsivePageContainer } from './ResponsivePageContainer';
@@ -55,7 +56,9 @@ const navItems = [
   { text: 'Holdings', icon: <HoldingsIcon />, path: '/holdings' },
   { text: 'Entry Strategies', icon: <PlanIcon />, path: '/entry-strategies' },
   { text: 'Entry Candidates', icon: <CandidatesIcon />, path: '/entry-candidates' },
-  { text: 'Buy Orders', icon: <GttIcon />, path: '/gtt' },
+  { text: 'Exit Candidates', icon: <ExitCandidatesIcon />, path: '/exit-candidates' },
+  { text: 'Orders', icon: <GttIcon />, path: '/gtt' },
+  { text: 'Trade History', icon: <TradeHistoryIcon />, path: '/trade-history' },
   { text: 'Jobs', icon: <JobsIcon />, path: '/jobs' },
   { text: 'Administration', icon: <AdminIcon />, path: '/admin', adminOnly: true },
 ];
@@ -64,7 +67,6 @@ const isRouteActive = (pathname: string, basePath: string) =>
   pathname === basePath || pathname.startsWith(`${basePath}/`);
 
 export default function Layout({ children }: LayoutProps) {
-  const [aiPanelOpen, setAiPanelOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
   const [accountMenuAnchorEl, setAccountMenuAnchorEl] = useState<HTMLElement | null>(
     null,
@@ -322,12 +324,6 @@ export default function Layout({ children }: LayoutProps) {
 
       <MobileNavigation onHelp={() => setHelpOpen(true)} />
       <JobMonitor />
-      <AIFloatingButton onClick={() => setAiPanelOpen(true)} />
-      <AIChatPanel
-        open={aiPanelOpen}
-        onClose={() => setAiPanelOpen(false)}
-        pageContext={{ page: location.pathname }}
-      />
       <HelpPanel open={helpOpen} onClose={() => setHelpOpen(false)} helpId="app" />
     </Box>
   );

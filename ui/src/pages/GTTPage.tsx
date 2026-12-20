@@ -6,15 +6,14 @@ import {
   Alert,
   CircularProgress,
   Button,
+  ButtonBase,
   Chip,
+  IconButton,
   TextField,
+  Tooltip,
   DialogTitle,
   DialogContent,
   DialogActions,
-  FormControl,
-  InputLabel,
-  Select,
-  MenuItem,
   useMediaQuery,
   useTheme,
   Table,
@@ -23,45 +22,70 @@ import {
   TableContainer,
   TableHead,
   TableRow,
+  Tabs,
+  Tab,
 } from '@mui/material';
 import {
+  InfoOutlined as InfoIcon,
   Refresh as RefreshIcon,
   Delete as DeleteIcon,
-  Tune as NormalizeIcon,
+  Tune as AdjustIcon,
+  TrendingUp as RevisionIcon,
 } from '@mui/icons-material';
 import { api } from '../api/client';
 import { useSession } from '../context/SessionContext';
 import { ResponsiveDialog } from '../components/ResponsiveDialog';
 import { ResponsivePageHeader } from '../components/ResponsivePageHeader';
 import { TradePageLayout } from '../components/TradePageLayout';
+import { TradeSummaryStrip } from '../components/TradeSummaryStrip';
 import { GTTMobileActionBar } from '../components/gtt/GTTMobileActionBar';
 import { MobileGTTOrderCard } from '../components/gtt/MobileGTTOrderCard';
-import type { GTTOrder, GttSideFilter, GttStatusFilter } from '../components/gtt/gttDisplay';
-import { orderSide, orderStatus } from '../components/gtt/gttDisplay';
+import { ProtectionStatusChip } from '../components/gtt/ProtectionStatusChip';
+import { SellOrderDetailsDialog } from '../components/gtt/SellOrderDetailsDialog';
+import { SellRevisionDialog } from '../components/gtt/SellRevisionDialog';
+import type { GTTOrder } from '../components/gtt/gttDisplay';
+import {
+  orderProtectionStatus,
+  orderSide,
+  orderSuggestedTrigger,
+  orderTriggerGap,
+  orderValue,
+} from '../components/gtt/gttDisplay';
+import type { ExitSellProtectionRow } from '../types';
 import { newPlacementKey } from '../utils/placementIdempotency';
 import { TradeDataTable } from '../components/tradeTable/TradeDataTable';
-import type { TradeColumnDef } from '../components/tradeTable/types';
+import type { TradeColumnDef, TradeTableConfig } from '../components/tradeTable/types';
 import { tradeTableRegistry } from '../config/tradeTableRegistry';
 import { uiPageConfigToTradeTableConfig, useUiPageConfig } from '../hooks/useUiPageConfig';
 
 const WARNING_TEXT = 'DELETE';
+const SELL_CANCEL_TEXT = 'CANCEL';
+
+type OrdersTab = 'BUY' | 'SELL';
+type GTTOrderRow = GTTOrder & { id: string | number };
 
 export default function GTTPage() {
   const { sessionId } = useSession();
   
-  const [orders, setOrders] = useState<GTTOrder[]>([]);
+  const [orders, setOrders] = useState<GTTOrderRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [ordersTab, setOrdersTab] = useState<OrdersTab>('BUY');
+  const [detailOrder, setDetailOrder] = useState<GTTOrderRow | null>(null);
+  const [revisionOrder, setRevisionOrder] = useState<GTTOrderRow | null>(null);
+  const [protectionRows, setProtectionRows] = useState<Record<string, ExitSellProtectionRow>>({});
+  const [protectionWarnings, setProtectionWarnings] = useState<string[]>([]);
+  const [protectionError, setProtectionError] = useState('');
+  const [protectionLoading, setProtectionLoading] = useState(false);
   
-  // Domain filters (pre-filter before config-driven table)
-  const [varianceThreshold, setVarianceThreshold] = useState<number | ''>('');
-  const [varianceFilterType, setVarianceFilterType] = useState<'gt' | 'lt'>('gt');
-  const [sideFilter, setSideFilter] = useState<GttSideFilter>('all');
-  const [statusFilter, setStatusFilter] = useState<GttStatusFilter>('all');
   const [selectedRows, setSelectedRows] = useState<Array<string | number>>([]);
 
-  const { config: uiConfig } = useUiPageConfig('buy_orders');
+  const { config: buyUiConfig } = useUiPageConfig('orders_buy');
+  const { config: sellUiConfig } = useUiPageConfig('orders_sell');
+  const uiConfig = ordersTab === 'SELL' ? sellUiConfig : buyUiConfig;
+  const isSellTab = ordersTab === 'SELL';
+  const confirmationText = isSellTab ? SELL_CANCEL_TEXT : WARNING_TEXT;
 
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down('sm'));
@@ -71,10 +95,9 @@ export default function GTTPage() {
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deleting, setDeleting] = useState(false);
 
-  // Normalize variance dialog
+  // Adjust variance dialog
   const [normalizeDialogOpen, setNormalizeDialogOpen] = useState(false);
-  const [normalizeConfirmText, setNormalizeConfirmText] = useState('');
-  const [targetVariance, setTargetVariance] = useState<number>(2);
+  const [targetVariance, setTargetVariance] = useState<number>(-2);
   const [normalizing, setNormalizing] = useState(false);
   const [normalizeResult, setNormalizeResult] = useState<{
     adjusted: Array<{ GTT_ID: string; Symbol: string; old_trigger: number; new_trigger: number; old_variance: number; new_variance: number; status: string; reason?: string }>;
@@ -82,18 +105,18 @@ export default function GTTPage() {
   } | null>(null);
 
   // Fetch orders
-  const fetchOrders = async () => {
+  const fetchOrders = async (): Promise<boolean> => {
     console.log('GTTPage: fetchOrders called, sessionId:', sessionId);
     if (!sessionId || sessionId.trim() === '') {
       setError('No session ID available - please start a session first');
-      return;
+      return false;
     }
     setLoading(true);
     setError('');
     try {
       // Skip session refresh for now - fetch GTT orders directly
       console.log('GTTPage: Fetching GTT orders for session:', sessionId);
-      const data = await api.getGTTOrders(sessionId);
+      const data = await api.getGTTOrders(sessionId, 'ALL');
       console.log('GTTPage: Got GTT orders:', data);
       const ordersWithId = (data.orders || []).map((item, index) => {
         const order = item as unknown as GTTOrder;
@@ -105,19 +128,36 @@ export default function GTTPage() {
         };
       });
       setOrders(ordersWithId);
-      
-      // Compute duplicates from all orders
-      const symbolCount: Record<string, number> = {};
-      ordersWithId.forEach(o => {
-        symbolCount[o.Symbol] = (symbolCount[o.Symbol] || 0) + 1;
-      });
-      const allDuplicates = new Set(Object.keys(symbolCount).filter(s => symbolCount[s] > 1));
-
+      return true;
     } catch (err) {
       console.error('GTT fetch error:', err);
       setError(err instanceof Error ? err.message : 'Failed to load orders');
+      return false;
     } finally {
       setLoading(false);
+    }
+  };
+
+  const fetchProtection = async (): Promise<boolean> => {
+    if (!sessionId || sessionId.trim() === '') return false;
+    setProtectionLoading(true);
+    setProtectionError('');
+    try {
+      const data = await api.getSellProtection(sessionId);
+      const rows: Record<string, ExitSellProtectionRow> = {};
+      data.rows.forEach((row) => {
+        if (row.gtt_id) rows[String(row.gtt_id)] = row;
+      });
+      setProtectionRows(rows);
+      setProtectionWarnings(data.warnings || []);
+      return true;
+    } catch (err) {
+      setProtectionError(
+        err instanceof Error ? err.message : 'Failed to reconcile SELL GTT protection',
+      );
+      return false;
+    } finally {
+      setProtectionLoading(false);
     }
   };
 
@@ -127,44 +167,59 @@ export default function GTTPage() {
     }
   }, [sessionId]);
 
-  // Filtered orders
-  const filteredOrders = useMemo(() => {
-    let result = orders;
-    
-    if (sideFilter !== 'all') {
-      result = result.filter((order) => orderSide(order) === sideFilter);
+  useEffect(() => {
+    if (sessionId && ordersTab === 'SELL') {
+      fetchProtection();
     }
+  }, [sessionId, ordersTab]);
 
-    if (statusFilter !== 'all') {
-      result = result.filter((order) => {
-        const status = orderStatus(order);
-        return statusFilter === 'active' ? status === 'active' : status !== 'active';
-      });
-    }
-    
-    // Variance filter
-    if (varianceThreshold !== '') {
-      if (varianceFilterType === 'gt') {
-        result = result.filter(o => 
-          (o['Variance (%)'] ?? 0) > varianceThreshold
-        );
-      } else {
-        result = result.filter(o => 
-          (o['Variance (%)'] ?? 0) < varianceThreshold
-        );
-      }
-    }
-    
-    // Buy only is already enforced by the backend (analyze_gtt_buy_orders)
-    // but we keep the checkbox for UI clarity
-    
-    return result;
-  }, [orders, varianceThreshold, varianceFilterType, sideFilter, statusFilter]);
+  // Merge broker-backed protection/revision data into the SELL order rows.
+  // Prefer protection CMP (holding last_price / same source as revision service)
+  // so SELL rows use the same, fresher CMP source as the revision/protection flow.
+  const enrichedOrders = useMemo(() => {
+    return orders.map((order) => {
+      const protection = protectionRows[String(order['GTT ID'] || '')];
+      if (!protection) return order;
+      return {
+        ...order,
+        LTP: protection.cmp ?? order.LTP,
+        'Suggested Trigger': protection.suggested_trigger,
+        'Protection Status': protection.protection_status,
+        'Protected Qty': protection.protected_quantity,
+        'Unprotected Qty': protection.unprotected_quantity,
+        'Holding Qty': protection.holding_quantity,
+        ATR: protection.atr,
+        'Revision Available': protection.revision_available,
+        'Revision Mode': protection.revision_mode,
+        'Revision Reason': protection.revision_reason,
+        'Requires Revision Approval': protection.requires_explicit_approval,
+        'Last Revised At': protection.last_revised_at,
+      };
+    });
+  }, [orders, protectionRows]);
+
+  // Orders are scoped to the active BUY/SELL tab; no user-configurable filters are applied.
+  const filteredOrders = useMemo(
+    () => enrichedOrders.filter((order) => orderSide(order) === ordersTab),
+    [enrichedOrders, ordersTab],
+  );
+
+  const buyOrderCount = useMemo(
+    () => orders.filter((order) => orderSide(order) === 'BUY').length,
+    [orders],
+  );
+  const sellOrderCount = useMemo(
+    () => orders.filter((order) => orderSide(order) === 'SELL').length,
+    [orders],
+  );
 
   // Total amount and duplicates
   const totalAmount = useMemo(() => {
+    if (isSellTab) {
+      return filteredOrders.reduce((sum, o) => sum + (orderValue(o) ?? 0), 0);
+    }
     return filteredOrders.reduce((sum, o) => sum + (o['Buy Amount'] ?? 0), 0);
-  }, [filteredOrders]);
+  }, [filteredOrders, isSellTab]);
 
   const duplicateSymbols = useMemo(() => {
     const symbolCount: Record<string, number> = {};
@@ -175,36 +230,62 @@ export default function GTTPage() {
   }, [filteredOrders]);
 
   const tableConfig = useMemo(() => {
-    const base = tradeTableRegistry.buy_orders.config;
-    const runtimeColumns = (base.columns as TradeColumnDef<GTTOrder>[]).map((col) => {
+    const pageId = isSellTab ? 'orders_sell' : 'orders_buy';
+    const base = tradeTableRegistry[pageId].config;
+    const numericColumnIds = new Set([
+      'Trigger Price',
+      'LTP',
+      'Order Price',
+      'Estimated Proceeds',
+      'Buy Amount',
+      'ATR',
+      'Protected Qty',
+      'Holding Qty',
+      'Unprotected Qty',
+    ]);
+    const runtimeColumns = (base.columns as TradeColumnDef<GTTOrderRow>[]).map((col) => {
       if (col.id === 'Symbol') {
         return {
           ...col,
           required: true,
-          valueGetter: (row: GTTOrder) => row.Symbol,
-          renderCell: (row: GTTOrder) => {
+          valueGetter: (row: GTTOrderRow) => row.Symbol,
+          renderCell: (row: GTTOrderRow) => {
             const isDup = duplicateSymbols.has(row.Symbol);
+            const color = isDup ? '#ed6c02' : 'inherit';
             return (
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
                 {isDup && <Chip label="DUP" size="small" color="warning" sx={{ height: 18, fontSize: '0.65rem' }} />}
-                <span style={{ color: isDup ? '#ed6c02' : 'inherit' }}>{row.Symbol}</span>
+                {isSellTab ? (
+                  <Tooltip title="View SELL order details">
+                    <ButtonBase
+                      onClick={() => setDetailOrder(row)}
+                      aria-label={`View SELL order details for ${row.Symbol}`}
+                      sx={{ borderRadius: 1, px: 0.5, py: 0.25, mx: -0.5, minWidth: 0 }}
+                    >
+                      <span style={{ color }}>{row.Symbol}</span>
+                      <InfoIcon sx={{ fontSize: 15, ml: 0.5, color: 'text.secondary' }} />
+                    </ButtonBase>
+                  </Tooltip>
+                ) : (
+                  <span style={{ color }}>{row.Symbol}</span>
+                )}
               </Box>
             );
           },
         };
       }
-      if (col.id === 'Trigger Price' || col.id === 'LTP') {
+      if (numericColumnIds.has(col.id)) {
         return {
           ...col,
-          valueGetter: (row: GTTOrder) => (row as any)[col.id],
+          valueGetter: (row: GTTOrderRow) => (row as unknown as Record<string, unknown>)[col.id],
           formatValue: (val: unknown) => (val == null ? 'N/A' : Number(val).toLocaleString()),
         };
       }
       if (col.id === 'Variance (%)') {
         return {
           ...col,
-          valueGetter: (row: GTTOrder) => row['Variance (%)'],
-          renderCell: (row: GTTOrder) => {
+          valueGetter: (row: GTTOrderRow) => row['Variance (%)'],
+          renderCell: (row: GTTOrderRow) => {
             const val = row['Variance (%)'];
             if (val == null) return <Typography variant="body2" color="text.disabled">N/A</Typography>;
             const bg = val < 0 ? '#ffcdd2' : '#c8e6c9';
@@ -212,39 +293,110 @@ export default function GTTPage() {
           },
         };
       }
-      if (col.id === 'Buy Amount') {
+      if (col.id === 'Trigger Gap (%)') {
         return {
           ...col,
-          valueGetter: (row: GTTOrder) => row['Buy Amount'],
-          formatValue: (val: unknown) => (val == null ? 'N/A' : Number(val).toLocaleString()),
+          valueGetter: (row: GTTOrderRow) => orderTriggerGap(row),
+          renderCell: (row: GTTOrderRow) => {
+            const val = orderTriggerGap(row);
+            if (val == null) return <Typography variant="body2" color="text.disabled">N/A</Typography>;
+            return <Typography variant="body2" fontWeight={700}>{val.toFixed(2)}%</Typography>;
+          },
+        };
+      }
+      if (col.id === 'Suggested Trigger') {
+        return {
+          ...col,
+          valueGetter: (row: GTTOrderRow) => orderSuggestedTrigger(row),
+          renderCell: (row: GTTOrderRow) => {
+            const value = orderSuggestedTrigger(row);
+            if (value == null) {
+              return <Typography variant="body2" color="text.disabled">N/A</Typography>;
+            }
+            return (
+              <Typography variant="body2" fontWeight={700} color="info.main">
+                {value.toLocaleString()}
+              </Typography>
+            );
+          },
+        };
+      }
+      if (col.id === 'Protection Status') {
+        return {
+          ...col,
+          valueGetter: (row: GTTOrderRow) => orderProtectionStatus(row),
+          renderCell: (row: GTTOrderRow) => (
+            <ProtectionStatusChip status={orderProtectionStatus(row)} />
+          ),
         };
       }
       if (col.id === 'Status') {
         return {
           ...col,
-          valueGetter: (row: GTTOrder) => (row as any)['Order Status'] ?? (row as any).Status ?? '',
+          valueGetter: (row: GTTOrderRow) => (row as unknown as Record<string, unknown>)['Order Status']
+            ?? (row as unknown as Record<string, unknown>).Status
+            ?? '',
           filterOptions: [{ value: 'ACTIVE', label: 'Active' }, { value: 'TRIGGERED', label: 'Triggered' }, { value: 'CANCELLED', label: 'Cancelled' }, { value: 'DELETED', label: 'Deleted' }, { value: 'EXPIRED', label: 'Expired' }],
         };
       }
       if (col.id === 'GTT ID') {
-        return { ...col, valueGetter: (row: GTTOrder) => row['GTT ID'] };
+        return { ...col, valueGetter: (row: GTTOrderRow) => row['GTT ID'] };
       }
       if (col.id === 'Qty') {
-        return { ...col, valueGetter: (row: GTTOrder) => row.Qty };
+        return { ...col, valueGetter: (row: GTTOrderRow) => row.Qty };
+      }
+      if (col.id === 'Broker') {
+        return { ...col, valueGetter: (row: GTTOrderRow) => row.Broker ?? '' };
+      }
+      if (col.id === 'Created At') {
+        return { ...col, valueGetter: (row: GTTOrderRow) => row['Created At'] ?? null };
       }
       return col;
     });
     const baseConfig = { ...base, columns: runtimeColumns };
-    const effective = uiConfig ? uiPageConfigToTradeTableConfig<any>('buy_orders', uiConfig, baseConfig as any) : (baseConfig as any);
-    const mergedColumns = (effective.columns as TradeColumnDef<any>[]).map((col) => {
+    const effective = uiConfig
+      ? uiPageConfigToTradeTableConfig<GTTOrderRow>(pageId, uiConfig, baseConfig as TradeTableConfig<GTTOrderRow>)
+      : baseConfig;
+    const mergedColumns = (effective.columns as TradeColumnDef<GTTOrderRow>[]).map((col) => {
       const runtime = runtimeColumns.find((c) => c.id === col.id);
       return runtime ? { ...runtime, ...col, renderCell: runtime.renderCell ?? col.renderCell, formatValue: runtime.formatValue ?? col.formatValue, filterOptions: runtime.filterOptions ?? col.filterOptions, valueGetter: runtime.valueGetter ?? col.valueGetter } : col;
     });
-    return { ...effective, columns: mergedColumns } as any;
-  }, [uiConfig, duplicateSymbols]);
+    return { ...effective, columns: mergedColumns };
+  }, [uiConfig, duplicateSymbols, isSellTab]);
 
   const handleRefresh = () => {
-    fetchOrders();
+    void fetchOrders();
+    if (isSellTab) {
+      void fetchProtection();
+    }
+  };
+
+  const handleReviewRevision = (rowId?: string | number) => {
+    const next = rowId ?? selectedRows[0];
+    if (next === undefined) {
+      setError('Select one SELL GTT to review a revision.');
+      return;
+    }
+    if (rowId === undefined && selectedRows.length !== 1) {
+      setError('Select exactly one SELL GTT to review a revision.');
+      return;
+    }
+    const order = enrichedOrders.find((item) => item.id === next);
+    if (!order || orderSide(order) !== 'SELL') {
+      setError('Select an active SELL GTT to review a revision.');
+      return;
+    }
+    if (!order['GTT ID']) {
+      setError('This SELL order does not expose a broker GTT id.');
+      return;
+    }
+    setError('');
+    setRevisionOrder(order);
+  };
+
+  const handleRevisionRefresh = async () => {
+    await fetchOrders();
+    await fetchProtection();
   };
 
   const handleDeleteClick = (rowId?: string | number, ids?: Array<string | number>) => {
@@ -257,7 +409,7 @@ export default function GTTPage() {
   };
 
   const handleDeleteConfirm = async () => {
-    if (deleteConfirmText !== WARNING_TEXT || !sessionId || deleting) return;
+    if (deleteConfirmText !== confirmationText || !sessionId || deleting) return;
     
     setDeleting(true);
     setError('');
@@ -268,11 +420,21 @@ export default function GTTPage() {
       const orderIds = selectedOrders.map(o => String(o['GTT ID'] || o.Symbol));
       
       const result = await api.deleteGTTOrders(sessionId, orderIds);
+      const refreshed = await fetchOrders();
       
-      setSuccessMsg(`Successfully deleted ${result.count} order(s)`);
-      setDeleteDialogOpen(false);
-      setSelectedRows([]);
-      fetchOrders();
+      if (refreshed) {
+        setSuccessMsg(
+          isSellTab
+            ? `Cancelled ${result.count} SELL GTT order(s). Broker state refreshed.`
+            : `Successfully deleted ${result.count} order(s)`,
+        );
+        setDeleteDialogOpen(false);
+        setSelectedRows([]);
+      } else {
+        setError(
+          `${isSellTab ? 'SELL GTT cancellation' : 'GTT deletion'} request completed for ${result.count} order(s), but the broker state could not be refreshed. Verify the orders in your broker before retrying.`,
+        );
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete orders');
     } finally {
@@ -286,12 +448,11 @@ export default function GTTPage() {
     setSelectedRows(next);
     setError('');
     setNormalizeDialogOpen(true);
-    setNormalizeConfirmText('');
     setNormalizeResult(null);
   };
 
   const handleNormalizeConfirm = async () => {
-    if (normalizeConfirmText !== 'ADJUST' || !sessionId || normalizing) return;
+    if (!sessionId || normalizing) return;
     
     setNormalizing(true);
     setError('');
@@ -309,12 +470,12 @@ export default function GTTPage() {
       );
       
       setNormalizeResult(result);
-      setSuccessMsg(`Normalized variance: ${result.adjusted.length} adjusted, ${result.failed.length} failed`);
+      setSuccessMsg(`Adjusted variance: ${result.adjusted.length} adjusted, ${result.failed.length} failed`);
       
       // Refresh after completion so the browser and broker state stay aligned.
       fetchOrders();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to normalize variance');
+      setError(err instanceof Error ? err.message : 'Failed to adjust variance');
     } finally {
       setNormalizing(false);
     }
@@ -322,13 +483,12 @@ export default function GTTPage() {
 
   const handleCloseNormalizeDialog = () => {
     setNormalizeDialogOpen(false);
-    setNormalizeConfirmText('');
     setNormalizeResult(null);
   };
 
   if (!sessionId) {
     return (
-      <TradePageLayout header={<ResponsivePageHeader title="Buy Orders" />}>
+      <TradePageLayout header={<ResponsivePageHeader title="Orders" />}>
         <Alert severity="warning">
           No active session. Please start a session from the Sessions page first.
         </Alert>
@@ -341,35 +501,65 @@ export default function GTTPage() {
       sx={{ pb: isMobile ? '88px' : 0 }}
       header={
         <ResponsivePageHeader
-          title="Buy Orders"
-          description="Active GTT buy orders for this session"
+          title="Orders"
+          primaryAction={
+            <Tooltip title="Refresh orders">
+              <span>
+                <IconButton
+                  aria-label="Refresh orders"
+                  color="primary"
+                  size="small"
+                  onClick={handleRefresh}
+                  disabled={loading || protectionLoading}
+                  sx={{ minWidth: 44, minHeight: 44 }}
+                >
+                  <RefreshIcon />
+                </IconButton>
+              </span>
+            </Tooltip>
+          }
         />
       }
     >
+      <Paper sx={{ mb: 2 }}>
+        <Tabs
+          value={ordersTab}
+          onChange={(_event, value: OrdersTab) => {
+            setOrdersTab(value);
+            setSelectedRows([]);
+            setDetailOrder(null);
+          }}
+          variant="fullWidth"
+          aria-label="Order side"
+        >
+          <Tab value="BUY" label={`BUY Orders (${buyOrderCount})`} />
+          <Tab value="SELL" label={`SELL Orders (${sellOrderCount})`} />
+        </Tabs>
+      </Paper>
 
-      {/* Total Amount Display */}
-      {orders.length > 0 && (
-        <Paper sx={{ p: 2, mb: 2, bgcolor: 'primary.light', color: 'primary.contrastText' }}>
-          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <Typography variant="h6">
-              Total Buy Amount Required:
-            </Typography>
-            <Typography variant="h5" fontWeight="bold">
-              ₹{totalAmount.toLocaleString()}
-            </Typography>
-          </Box>
-          <Box sx={{ display: 'flex', gap: 2, mt: 1 }}>
-            <Typography variant="body2">
-              Total Orders: {filteredOrders.length}
-            </Typography>
-            {duplicateSymbols.size > 0 && (
-              <Typography variant="body2" color="warning.dark">
-                Duplicates: {duplicateSymbols.size} symbol(s)
-              </Typography>
-            )}
-          </Box>
-        </Paper>
-      )}
+      {/* Compact summary */}
+      {orders.length > 0 ? (
+        <TradeSummaryStrip
+          ariaLabel="Orders summary"
+          items={[
+            {
+              label: `Total ${isSellTab ? 'SELL ' : ''}Orders`,
+              value: filteredOrders.length,
+            },
+            {
+              label: isSellTab ? 'Total Estimated SELL Proceeds' : 'Total Buy Amount Required',
+              value: `₹${totalAmount.toLocaleString()}`,
+            },
+            ...(duplicateSymbols.size > 0
+              ? [{
+                  label: 'Duplicates',
+                  value: `${duplicateSymbols.size} symbol(s)`,
+                  tone: 'warning' as const,
+                }]
+              : []),
+          ]}
+        />
+      ) : null}
 
       {/* Error/Success Messages */}
       {error && (
@@ -384,101 +574,141 @@ export default function GTTPage() {
         </Alert>
       )}
 
+      {isSellTab && protectionError ? (
+        <Alert severity="warning" sx={{ mb: 2 }} onClose={() => setProtectionError('')}>
+          Protection reconciliation failed: {protectionError}. Revision actions are disabled
+          until the broker state can be read.
+        </Alert>
+      ) : null}
+
+      {isSellTab && protectionWarnings.length > 0 ? (
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          <Typography variant="subtitle2">Protection data quality warnings</Typography>
+          <Box component="ul" sx={{ pl: 2.5, my: 0.5 }}>
+            {protectionWarnings.map((warning) => (
+              <li key={warning}>
+                <Typography variant="body2">{warning}</Typography>
+              </li>
+            ))}
+          </Box>
+        </Alert>
+      ) : null}
+
       {/* Orders Table */}
-      <TradeDataTable<GTTOrder>
+      <TradeDataTable<GTTOrderRow>
         config={tableConfig}
-        rows={filteredOrders}
-        getRowId={(row) => (row as any).id ?? `${row['GTT ID']}-${row.Symbol}`}
+        rows={filteredOrders as GTTOrderRow[]}
+        getRowId={(row) => row.id}
         loading={loading}
         error={error || null}
         onRetry={handleRefresh}
-        emptyTitle={orders.length === 0 ? 'No GTT orders found' : 'No orders match filters'}
+        emptyTitle={`No ${ordersTab} GTT orders found`}
         onSelectionChange={setSelectedRows}
-        isRowSelectable={(row) => (row.Side ?? 'BUY') === 'BUY'}
-        selectionActions={[
-          {
-            label: 'Delete Selected',
-            color: 'error',
-            variant: 'contained',
-            icon: <DeleteIcon />,
-            onClick: (ids) => handleDeleteClick(undefined, ids),
-          },
-          {
-            label: 'Normalize Variance',
-            color: 'info',
-            variant: 'contained',
-            icon: <NormalizeIcon />,
-            onClick: (ids) => handleNormalizeClick(undefined, ids),
-          },
-        ]}
+        isRowSelectable={(row) => orderSide(row) === ordersTab}
+        showClearSelection={false}
+        showFiltersButton={false}
+        selectionActions={
+          isSellTab
+            ? [
+                {
+                  label: 'Review Revision',
+                  color: 'info',
+                  variant: 'contained',
+                  icon: <RevisionIcon />,
+                  disabled: selectedRows.length !== 1,
+                  onClick: (ids) => handleReviewRevision(ids[0]),
+                },
+                {
+                  label: 'Cancel SELL GTT',
+                  color: 'error',
+                  variant: 'contained',
+                  icon: <DeleteIcon />,
+                  onClick: (ids) => handleDeleteClick(undefined, ids),
+                },
+              ]
+            : [
+                {
+                  label: 'Delete Selected',
+                  color: 'error',
+                  variant: 'contained',
+                  icon: <DeleteIcon />,
+                  onClick: (ids) => handleDeleteClick(undefined, ids),
+                },
+                {
+                  label: 'Adjust Variance',
+                  color: 'info',
+                  variant: 'contained',
+                  icon: <AdjustIcon />,
+                  onClick: (ids) => handleNormalizeClick(undefined, ids),
+                },
+              ]
+        }
         renderMobileCard={(row, selected, toggleSelect) => (
           <MobileGTTOrderCard
             order={row}
             selected={selected}
             duplicate={duplicateSymbols.has(row.Symbol)}
             onToggleSelect={() => toggleSelect()}
-            onDelete={() => handleDeleteClick((row as any).id)}
-            onNormalize={() => handleNormalizeClick((row as any).id)}
+            onDelete={() => handleDeleteClick(row.id)}
+            onNormalize={isSellTab
+              ? undefined
+              : () => handleNormalizeClick(row.id)}
+            onRevise={isSellTab ? () => handleReviewRevision(row.id) : undefined}
           />
         )}
-        toolbarExtra={
-          <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', alignItems: 'center', mb: 1 }}>
-            <FormControl size="small" sx={{ minWidth: 110 }}>
-              <InputLabel>Side</InputLabel>
-              <Select value={sideFilter} label="Side" onChange={(e) => setSideFilter(e.target.value as GttSideFilter)}>
-                <MenuItem value="all">All</MenuItem>
-                <MenuItem value="BUY">BUY</MenuItem>
-                <MenuItem value="SELL">SELL</MenuItem>
-              </Select>
-            </FormControl>
-            <FormControl size="small" sx={{ minWidth: 120 }}>
-              <InputLabel>Status</InputLabel>
-              <Select value={statusFilter} label="Status" onChange={(e) => setStatusFilter(e.target.value as GttStatusFilter)}>
-                <MenuItem value="all">All</MenuItem>
-                <MenuItem value="active">Active</MenuItem>
-                <MenuItem value="inactive">Inactive</MenuItem>
-              </Select>
-            </FormControl>
-            <TextField
-              size="small"
-              type="number"
-              placeholder="Variance %"
-              value={varianceThreshold}
-              onChange={(e) => setVarianceThreshold(e.target.value === '' ? '' : Number(e.target.value))}
-              sx={{ width: 120 }}
-            />
-            <Button size="small" variant={varianceFilterType === 'gt' ? 'contained' : 'outlined'} onClick={() => setVarianceFilterType('gt')} sx={{ minWidth: 40 }}>&gt;</Button>
-            <Button size="small" variant={varianceFilterType === 'lt' ? 'contained' : 'outlined'} onClick={() => setVarianceFilterType('lt')} sx={{ minWidth: 40 }}>&lt;</Button>
-            <Button variant="outlined" startIcon={<RefreshIcon />} onClick={handleRefresh} disabled={loading} sx={{ ml: 'auto' }}>Refresh</Button>
-          </Box>
-        }
       />
 
       {/* Status Bar */}
       <Paper sx={{ p: 1, mt: 2 }}>
-        <Box sx={{ display: 'flex', gap: 2, alignItems: 'center' }}>
-          <Chip label={`Total: ${orders.length}`} size="small" />
-          <Chip label={`Filtered: ${filteredOrders.length}`} size="small" color="primary" />
+        <Box sx={{ display: 'flex', gap: 2, alignItems: 'center', flexWrap: 'wrap' }}>
+          <Chip label={`Total: ${isSellTab ? sellOrderCount : buyOrderCount}`} size="small" />
+          <Chip label={`Showing: ${filteredOrders.length}`} size="small" color="primary" />
           <Chip label={`Selected: ${selectedRows.length}`} size="small" color="secondary" />
         </Box>
       </Paper>
 
       <GTTMobileActionBar
         count={selectedRows.length}
-        disabled={deleting || normalizing}
+        disabled={deleting || normalizing || protectionLoading}
+        mode={ordersTab}
         onDelete={() => handleDeleteClick()}
-        onNormalize={() => handleNormalizeClick()}
-        onClear={() => setSelectedRows([])}
+        onNormalize={isSellTab ? undefined : () => handleNormalizeClick()}
+        onRevise={isSellTab ? () => handleReviewRevision() : undefined}
       />
 
-      {/* Delete Confirmation Dialog */}
+      {/* SELL order detail view (broker-backed, read-only) */}
+      <SellOrderDetailsDialog
+        open={Boolean(detailOrder)}
+        order={detailOrder}
+        onClose={() => setDetailOrder(null)}
+      />
+
+      <SellRevisionDialog
+        open={Boolean(revisionOrder)}
+        order={revisionOrder}
+        sessionId={sessionId || ''}
+        onClose={() => setRevisionOrder(null)}
+        onRefresh={handleRevisionRefresh}
+      />
+
+      {/* Delete / Cancel Confirmation Dialog */}
       <ResponsiveDialog open={deleteDialogOpen} onClose={() => setDeleteDialogOpen(false)} maxWidth="sm" fullWidth>
         <DialogTitle>
-          Confirm Delete GTT Orders
+          {isSellTab ? 'Confirm Cancel SELL GTT Orders' : 'Confirm Delete GTT Orders'}
         </DialogTitle>
         <DialogContent>
           <Alert severity="warning" sx={{ mb: 2 }}>
-            You are about to delete <strong>{selectedRows.length}</strong> GTT order(s). This action cannot be undone.
+            {isSellTab ? (
+              <>
+                You are about to cancel <strong>{selectedRows.length}</strong> SELL GTT order(s).
+                This removes the broker-side protective SELL order. No replacement SELL GTT is
+                placed automatically, and protection will not be active after cancellation.
+              </>
+            ) : (
+              <>
+                You are about to delete <strong>{selectedRows.length}</strong> GTT order(s). This action cannot be undone.
+              </>
+            )}
           </Alert>
           
           <TableContainer>
@@ -520,10 +750,14 @@ export default function GTTPage() {
           <Box sx={{ mt: 2 }}>
             <TextField
               fullWidth
-              label={`Type "${WARNING_TEXT}" to confirm`}
+              label={`Type "${confirmationText}" to confirm`}
               value={deleteConfirmText}
               onChange={(e) => setDeleteConfirmText(e.target.value)}
-              helperText="This will permanently delete the selected GTT orders"
+              helperText={
+                isSellTab
+                  ? 'This cancels the selected broker SELL GTTs; it does not place replacement protection.'
+                  : 'This will permanently delete the selected GTT orders'
+              }
             />
           </Box>
         </DialogContent>
@@ -535,23 +769,25 @@ export default function GTTPage() {
             onClick={handleDeleteConfirm} 
             variant="contained" 
             color="error"
-            disabled={deleteConfirmText !== WARNING_TEXT || deleting}
+            disabled={deleteConfirmText !== confirmationText || deleting}
           >
-            {deleting ? 'Deleting...' : `Delete ${selectedRows.length} Orders`}
+            {deleting
+              ? (isSellTab ? 'Cancelling...' : 'Deleting...')
+              : (isSellTab ? `Cancel ${selectedRows.length} SELL GTTs` : `Delete ${selectedRows.length} Orders`)}
           </Button>
         </DialogActions>
       </ResponsiveDialog>
 
-      {/* Normalize Variance Dialog */}
+      {/* Adjust Variance Dialog */}
       <ResponsiveDialog open={normalizeDialogOpen} onClose={handleCloseNormalizeDialog} maxWidth="sm" fullWidth>
         <DialogTitle>
-          Normalize Variance for Selected Orders
+          Adjust Variance for Selected Orders
         </DialogTitle>
         <DialogContent>
           {normalizeResult ? (
             <Box>
               <Alert severity="success" sx={{ mb: 2 }}>
-                Variance normalization complete!
+                Variance adjustment complete!
               </Alert>
               <Typography variant="subtitle2" gutterBottom>
                 Adjusted Orders:
@@ -617,17 +853,13 @@ export default function GTTPage() {
             </Box>
           ) : (
             <>
-              <Alert severity="info" sx={{ mb: 2 }}>
-                Adjust trigger prices for <strong>{selectedRows.length}</strong> selected order(s) to achieve target variance of <strong>{targetVariance}%</strong>.
-              </Alert>
-              
               <TextField
                 fullWidth
                 type="number"
                 label="Target Variance (%)"
                 value={targetVariance}
                 onChange={(e) => setTargetVariance(Number(e.target.value))}
-                helperText="Enter target variance percentage (e.g., 2 for 2%)"
+                helperText="Enter target variance percentage (e.g., -2 for -2%)"
                 sx={{ mb: 2 }}
               />
 
@@ -671,16 +903,6 @@ export default function GTTPage() {
                   </TableBody>
                 </Table>
               </TableContainer>
-
-              <Box sx={{ mt: 2 }}>
-                <TextField
-                  fullWidth
-                  label='Type "ADJUST" to confirm'
-                  value={normalizeConfirmText}
-                  onChange={(e) => setNormalizeConfirmText(e.target.value)}
-                  helperText="This will modify the trigger prices for selected orders"
-                />
-              </Box>
             </>
           )}
         </DialogContent>
@@ -698,9 +920,9 @@ export default function GTTPage() {
                 onClick={handleNormalizeConfirm} 
                 variant="contained" 
                 color="info"
-                disabled={normalizeConfirmText !== 'ADJUST' || normalizing}
+                disabled={normalizing}
               >
-                {normalizing ? 'Adjusting...' : `Normalize ${selectedRows.length} Orders`}
+                {normalizing ? 'Adjusting...' : `Adjust ${selectedRows.length} Orders`}
               </Button>
             </>
           )}

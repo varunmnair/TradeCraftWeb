@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Button, Paper, Typography } from '@mui/material';
 import {
   DataGrid,
@@ -21,7 +21,8 @@ import { useTradeTableState } from './tableState';
 import { TradeMobileFilterDialog } from './TradeMobileFilterDialog';
 import { TradeSelectionToolbar } from './TradeSelectionToolbar';
 import { TradeTableToolbar } from './TradeTableToolbar';
-import type { TradeSelectionAction, TradeTableConfig } from './types';
+import { TradeColumnSelector } from './TradeColumnSelector';
+import type { TradeColumnSelectorPlacement, TradeSelectionAction, TradeTableConfig } from './types';
 
 interface TradeDataTableProps<T extends GridValidRowModel> {
   config: TradeTableConfig<T>;
@@ -38,10 +39,24 @@ interface TradeDataTableProps<T extends GridValidRowModel> {
   renderMobileCard?: (row: T, selected: boolean, toggleSelect: () => void) => React.ReactNode;
   /** Optional extra toolbar content (page-specific controls). */
   toolbarExtra?: React.ReactNode;
+  /** Called when the shared search field changes; the table still filters locally. */
+  onSearchChange?: (value: string) => void;
   /** Called when selected IDs change. */
   onSelectionChange?: (ids: Array<string | number>) => void;
   /** Disable selection for specific rows. */
   isRowSelectable?: (row: T) => boolean;
+  /** Optional page-level filter applied before sorting; keeps hidden selected rows selected. */
+  rowFilter?: (row: T) => boolean;
+  /** Changing this value clears the current selection without changing filters/sort. */
+  selectionResetKey?: string | number;
+  /** Optional page-specific summary shown in the contextual selection toolbar. */
+  selectionSummary?: React.ReactNode;
+  /** Show the Clear Selection button in the contextual selection toolbar. Defaults to true. */
+  showClearSelection?: boolean;
+  /** Show the shared Filters button and mobile filter dialog. Defaults to true. */
+  showFiltersButton?: boolean;
+  /** Adaptive placement for the Columns selector. Defaults to auto. */
+  columnSelectorPlacement?: TradeColumnSelectorPlacement;
   height?: number | string;
 }
 
@@ -57,16 +72,31 @@ export function TradeDataTable<T extends GridValidRowModel>({
   selectionActions = [],
   renderMobileCard,
   toolbarExtra,
+  onSearchChange,
   onSelectionChange,
   isRowSelectable,
+  rowFilter,
+  selectionResetKey,
+  selectionSummary,
+  showClearSelection = true,
+  showFiltersButton = true,
+  columnSelectorPlacement,
   height = 560,
 }: TradeDataTableProps<T>) {
   const theme = useTheme();
   const mobile = useMediaQuery(theme.breakpoints.down('sm'));
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
-  const table = useTradeTableState({ config, rows, getRowId });
+  const table = useTradeTableState({ config, rows, getRowId, rowFilter });
   const { config: resolved } = table;
+
+  const previousSelectionResetKey = useRef(selectionResetKey);
+  useEffect(() => {
+    if (previousSelectionResetKey.current === selectionResetKey) return;
+    previousSelectionResetKey.current = selectionResetKey;
+    table.setSelectedIds([]);
+    onSelectionChange?.([]);
+  }, [selectionResetKey, table.setSelectedIds, onSelectionChange]);
 
   const visibleColumns = useMemo(
     () => getVisibleOrderedColumns(resolved).filter((c) => table.columnVisibility[c.id] !== false),
@@ -153,6 +183,25 @@ export function TradeDataTable<T extends GridValidRowModel>({
 
   const activeFilters = table.filters;
   const filterableColumns = getFilterableColumns(resolved);
+  const cardMode = mobile && Boolean(renderMobileCard);
+  const hasFunctionalControls = Boolean(
+    (resolved.searchEnabled && resolved.searchField)
+      || showFiltersButton
+      || table.activeFilterCount > 0
+      || toolbarExtra,
+  );
+  const requestedPlacement = columnSelectorPlacement ?? resolved.columnSelectorPlacement ?? 'auto';
+  const effectiveColumnSelectorPlacement: TradeColumnSelectorPlacement =
+    cardMode
+      ? 'hidden'
+      : requestedPlacement === 'auto'
+        ? (hasFunctionalControls ? 'toolbar' : 'header')
+        : requestedPlacement;
+
+  const handleSearchChange = (value: string) => {
+    table.setSearch(value);
+    onSearchChange?.(value);
+  };
 
   const emptyState = (
     <TradeEmptyState
@@ -186,27 +235,32 @@ export function TradeDataTable<T extends GridValidRowModel>({
     </Box>
   ) : null;
 
+  const showHeaderColumnSelector = effectiveColumnSelectorPlacement === 'header';
+
   return (
     <Box sx={{ width: '100%', minWidth: 0 }}>
       <TradeTableToolbar
         config={resolved}
         search={table.search}
-        onSearchChange={table.setSearch}
+        onSearchChange={handleSearchChange}
         activeFilterCount={table.activeFilterCount}
         onClearFilters={table.clearFilters}
-        onOpenMobileFilters={() => setMobileFiltersOpen(true)}
+        onOpenMobileFilters={showFiltersButton ? () => setMobileFiltersOpen(true) : undefined}
         columnVisibility={table.columnVisibility}
         onColumnVisibilityChange={table.setColumnVisible}
         onResetColumns={table.resetColumns}
         mobile={mobile}
+        extraContent={toolbarExtra ? <Box sx={{ flex: 1, minWidth: 0, '& > *': { mb: '0 !important' } }}>{toolbarExtra}</Box> : undefined}
+        columnSelectorPlacement={effectiveColumnSelectorPlacement}
       />
-      {toolbarExtra}
 
       {resolved.selectionEnabled ? (
         <TradeSelectionToolbar
           selectedIds={table.selectedIds}
           actions={selectionActions}
           onClearSelection={() => setSelection([])}
+          summary={selectionSummary}
+          showClearSelection={showClearSelection}
         />
       ) : null}
 
@@ -217,7 +271,33 @@ export function TradeDataTable<T extends GridValidRowModel>({
       ) : mobile && renderMobileCard ? (
         mobileCards
       ) : (
-        <Paper variant="outlined" sx={{ height, width: '100%', overflow: 'hidden' }}>
+        <Paper variant="outlined" sx={{ position: 'relative', height, width: '100%', overflow: 'hidden' }}>
+          {showHeaderColumnSelector ? (
+            <Box
+              sx={{
+                position: 'absolute',
+                top: 0,
+                right: 0,
+                width: 44,
+                height: 40,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                bgcolor: 'background.paper',
+                borderLeft: '1px solid',
+                borderBottom: '1px solid',
+                borderColor: 'divider',
+                zIndex: 2,
+              }}
+            >
+              <TradeColumnSelector
+                config={resolved}
+                columnVisibility={table.columnVisibility}
+                onColumnVisibilityChange={table.setColumnVisible}
+                onResetColumns={table.resetColumns}
+              />
+            </Box>
+          ) : null}
           <DataGrid
             rows={pagedRows}
             columns={gridColumns}
@@ -234,6 +314,7 @@ export function TradeDataTable<T extends GridValidRowModel>({
             rowCount={table.sortedRows.length}
             checkboxSelection={resolved.selectionEnabled}
             disableRowSelectionOnClick
+            keepNonExistentRowsSelected
             rowSelectionModel={table.selectedIds as GridRowSelectionModel}
             onRowSelectionModelChange={handleSelectionChange}
             isRowSelectable={isRowSelectable ? (params) => isRowSelectable(params.row as T) : undefined}
@@ -267,6 +348,9 @@ export function TradeDataTable<T extends GridValidRowModel>({
             sx={{
               border: 0,
               '& .MuiDataGrid-columnHeaders': { minHeight: 40, maxHeight: 40, lineHeight: '40px' },
+              '& .MuiDataGrid-columnHeadersInner, & .MuiDataGrid-columnHeaderRow': showHeaderColumnSelector
+                ? { paddingRight: '44px' }
+                : undefined,
               '& .MuiDataGrid-columnHeader': { minHeight: 40, maxHeight: 40 },
               '& .MuiDataGrid-cell': { py: 0.5 },
               '& .MuiDataGrid-columnSeparator': { opacity: 0.2 },
@@ -295,18 +379,20 @@ export function TradeDataTable<T extends GridValidRowModel>({
         </Box>
       ) : null}
 
-      <TradeMobileFilterDialog
-        open={mobileFiltersOpen}
-        onClose={() => setMobileFiltersOpen(false)}
-        columns={filterableColumns}
-        rows={rows}
-        filters={activeFilters}
-        onApply={(next) => {
-          table.setFilters(next);
-          table.setPage(0);
-        }}
-        onClear={table.clearFilters}
-      />
+      {showFiltersButton ? (
+        <TradeMobileFilterDialog
+          open={mobileFiltersOpen}
+          onClose={() => setMobileFiltersOpen(false)}
+          columns={filterableColumns}
+          rows={rows}
+          filters={activeFilters}
+          onApply={(next) => {
+            table.setFilters(next);
+            table.setPage(0);
+          }}
+          onClear={table.clearFilters}
+        />
+      ) : null}
     </Box>
   );
 }

@@ -3,7 +3,7 @@ import type { AgeReason, HoldingsRow } from '../../types';
 
 /** Display-only helpers shared by the desktop grid and mobile holding cards. */
 export const AGE_REASON_MESSAGES: Record<Exclude<AgeReason, null>, string> = {
-  order_history_not_fetched: 'Order history not uploaded. Upload CSV to calculate age.',
+  order_history_not_fetched: 'Trade history is empty. Add trades in Trade History to calculate age.',
   no_trades_for_symbol: 'No trade records found for this symbol.',
   no_buy_trades: 'Only sell trades found — no buy history to calculate age from.',
   buy_trades_beyond_400_days: 'Oldest buy is >400 days old. Age capped at 400 days.',

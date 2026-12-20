@@ -41,7 +41,6 @@ const STATUS_OPTIONS = [
   { value: 'READY', label: 'Ready' },
   { value: 'WARNING', label: 'Warning' },
   { value: 'REVIEW', label: 'Review' },
-  { value: 'SKIPPED', label: 'Skipped' },
 ];
 
 const SORT_FIELDS: Array<{ field: CandidateSort['field']; label: string }> = [

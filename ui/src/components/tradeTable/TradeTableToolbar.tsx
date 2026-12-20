@@ -2,24 +2,19 @@ import {
   Clear as ClearIcon,
   FilterList as FilterListIcon,
   Search as SearchIcon,
-  ViewColumn as ViewColumnIcon,
 } from '@mui/icons-material';
 import {
   Badge,
   Box,
   Button,
-  Checkbox,
   IconButton,
   InputAdornment,
-  ListItemText,
-  Menu,
-  MenuItem,
   TextField,
-  Tooltip,
   Typography,
 } from '@mui/material';
-import { useState, type MouseEvent } from 'react';
-import type { TradeTableResolvedConfig } from './types';
+import type { ReactNode } from 'react';
+import { TradeColumnSelector } from './TradeColumnSelector';
+import type { TradeColumnSelectorPlacement, TradeTableResolvedConfig } from './types';
 
 interface TradeTableToolbarProps {
   config: TradeTableResolvedConfig<any>;
@@ -33,6 +28,10 @@ interface TradeTableToolbarProps {
   onResetColumns: () => void;
   /** Show mobile filters button instead of relying on column headers. */
   mobile?: boolean;
+  /** Extra page-specific controls rendered in the same row (left side). */
+  extraContent?: ReactNode;
+  /** Adaptive placement for the Columns selector. Defaults to auto. */
+  columnSelectorPlacement?: TradeColumnSelectorPlacement;
 }
 
 export function TradeTableToolbar({
@@ -46,11 +45,26 @@ export function TradeTableToolbar({
   onColumnVisibilityChange,
   onResetColumns,
   mobile = false,
+  extraContent,
+  columnSelectorPlacement = 'auto',
 }: TradeTableToolbarProps) {
-  const [columnsAnchor, setColumnsAnchor] = useState<HTMLElement | null>(null);
+  const hasSearch = Boolean(config.searchEnabled && config.searchField);
+  const hasFiltersButton = Boolean(onOpenMobileFilters);
+  const hasActiveFilters = hasFiltersButton && activeFilterCount > 0;
+  const hasFunctionalControls = hasSearch || hasFiltersButton || hasActiveFilters || Boolean(extraContent);
 
-  const openColumnsMenu = (e: MouseEvent<HTMLElement>) => setColumnsAnchor(e.currentTarget);
-  const closeColumnsMenu = () => setColumnsAnchor(null);
+  const resolvedPlacement: TradeColumnSelectorPlacement =
+    columnSelectorPlacement === 'auto'
+      ? (hasFunctionalControls ? 'toolbar' : 'header')
+      : columnSelectorPlacement;
+
+  // Column visibility does not affect card-based mobile layouts.
+  const showColumnSelector = !mobile && resolvedPlacement === 'toolbar';
+
+  // Do not render an empty toolbar row. Header/hidden mode leaves no toolbar-only Columns row.
+  if (!hasFunctionalControls && !showColumnSelector) {
+    return null;
+  }
 
   return (
     <Box
@@ -63,8 +77,17 @@ export function TradeTableToolbar({
         mb: 1.5,
       }}
     >
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
-        {config.searchEnabled && config.searchField ? (
+      <Box
+        sx={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: 1,
+          flexWrap: 'wrap',
+          flex: 1,
+          minWidth: 0,
+        }}
+      >
+        {hasSearch ? (
           <TextField
             size="small"
             placeholder="Search symbol"
@@ -77,12 +100,24 @@ export function TradeTableToolbar({
                   <SearchIcon fontSize="small" />
                 </InputAdornment>
               ),
+              endAdornment: search ? (
+                <InputAdornment position="end">
+                  <IconButton
+                    aria-label="Clear search"
+                    size="small"
+                    edge="end"
+                    onClick={() => onSearchChange('')}
+                  >
+                    <ClearIcon fontSize="small" />
+                  </IconButton>
+                </InputAdornment>
+              ) : null,
             }}
             sx={{ width: { xs: '100%', sm: 260 }, maxWidth: '100%' }}
           />
         ) : null}
 
-        {onOpenMobileFilters ? (
+        {hasFiltersButton ? (
           <Button
             variant="outlined"
             size="small"
@@ -98,7 +133,7 @@ export function TradeTableToolbar({
           </Button>
         ) : null}
 
-        {activeFilterCount > 0 ? (
+        {hasActiveFilters ? (
           <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.75 }}>
             <Typography variant="body2" color="primary" sx={{ fontWeight: 500 }}>
               {activeFilterCount} Filter{activeFilterCount === 1 ? '' : 's'} Active
@@ -113,36 +148,20 @@ export function TradeTableToolbar({
             </Button>
           </Box>
         ) : null}
+
+        {extraContent}
       </Box>
 
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-        <Tooltip title="Columns">
-          <IconButton aria-label="Configure columns" onClick={openColumnsMenu} size="small" sx={{ minWidth: 40, minHeight: 40 }}>
-            <ViewColumnIcon />
-          </IconButton>
-        </Tooltip>
-        <Menu anchorEl={columnsAnchor} open={Boolean(columnsAnchor)} onClose={closeColumnsMenu}>
-          {config.columns
-            .filter((c) => !c.tableHidden)
-            .map((col) => {
-              const visible = columnVisibility[col.id] !== false;
-              return (
-                <MenuItem
-                  key={col.id}
-                  disabled={Boolean(col.required)}
-                  onClick={() => onColumnVisibilityChange(col.id, !visible)}
-                  dense
-                >
-                  <Checkbox checked={visible} size="small" />
-                  <ListItemText primary={col.label} secondary={col.required ? 'Required' : undefined} />
-                </MenuItem>
-              );
-            })}
-          <MenuItem onClick={() => { onResetColumns(); closeColumnsMenu(); }} dense>
-            <ListItemText primary="Reset columns" />
-          </MenuItem>
-        </Menu>
-      </Box>
+      {showColumnSelector ? (
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, ml: { sm: 'auto' } }}>
+          <TradeColumnSelector
+            config={config}
+            columnVisibility={columnVisibility}
+            onColumnVisibilityChange={onColumnVisibilityChange}
+            onResetColumns={onResetColumns}
+          />
+        </Box>
+      ) : null}
     </Box>
   );
 }

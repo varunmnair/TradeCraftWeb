@@ -11,6 +11,7 @@ import type {
 export const DEFAULT_PAGE_SIZES = [25, 50, 100] as const;
 export const DEFAULT_PAGE_SIZE = 25;
 export const DEFAULT_DENSITY: TradeTableResolvedConfig['density'] = 'compact';
+export const DEFAULT_COLUMN_SELECTOR_PLACEMENT: TradeTableResolvedConfig['columnSelectorPlacement'] = 'auto';
 
 const OPERATORS_BY_TYPE: Record<TradeColumnDataType, TradeFilterOperator[]> = {
   text: ['contains', 'equals'],
@@ -135,6 +136,7 @@ export function resolveTradeTableConfig<T extends GridValidRowModel>(
     selectionEnabled: Boolean(config.selectionEnabled),
     mobilePrimaryFields,
     mobileDetailFields,
+    columnSelectorPlacement: config.columnSelectorPlacement ?? DEFAULT_COLUMN_SELECTOR_PLACEMENT,
   };
 }
 
