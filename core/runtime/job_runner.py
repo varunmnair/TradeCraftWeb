@@ -16,6 +16,12 @@ from db.database import SessionLocal
 
 LOGGER = logging.getLogger(__name__)
 
+JOB_STATUS_PENDING = "pending"
+JOB_STATUS_RUNNING = "running"
+JOB_STATUS_SUCCEEDED = "succeeded"
+JOB_STATUS_FAILED = "failed"
+JOB_STATUS_PURGED = "purged"
+
 
 class JobExecutionError(Exception):
     def __init__(
@@ -69,7 +75,7 @@ class JobRunner:
                 user_id=user_id,
                 session_id=session_id,
                 job_type=job_type,
-                status="pending",
+                status=JOB_STATUS_PENDING,
                 progress=0.0,
                 payload_json=payload_json,
             )
@@ -103,7 +109,7 @@ class JobRunner:
             query = db.query(models.Job).filter(
                 models.Job.session_id == session_id,
                 models.Job.job_type == job_type,
-                models.Job.status == "succeeded",
+                models.Job.status == JOB_STATUS_SUCCEEDED,
             )
             job = query.order_by(models.Job.updated_at.desc()).first()
             if not job or not job.result_json:
@@ -116,7 +122,7 @@ class JobRunner:
             job = db.get(models.Job, job_id)
             if not job:
                 return
-            job.status = "running"
+            job.status = JOB_STATUS_RUNNING
             job.progress = 0.1
             job.updated_at = datetime.now(timezone.utc)
             db.commit()
@@ -125,13 +131,13 @@ class JobRunner:
             handler = self._handlers[job.job_type]
             try:
                 result = handler(payload)
-                job.status = "succeeded"
+                job.status = JOB_STATUS_SUCCEEDED
                 job.progress = 1.0
                 job.result_json = json.dumps(result)
                 job.error_json = None
             except JobExecutionError as err:
                 LOGGER.exception("Job %s failed: %s", job_id, err)
-                job.status = "failed"
+                job.status = JOB_STATUS_FAILED
                 job.error_json = json.dumps(
                     {
                         "error_code": err.error_code,
@@ -142,7 +148,7 @@ class JobRunner:
                 )
             except Exception as exc:  # noqa: BLE001
                 LOGGER.exception("Job %s encountered an unexpected error", job_id)
-                job.status = "failed"
+                job.status = JOB_STATUS_FAILED
                 job.error_json = json.dumps(
                     {
                         "error_code": "internal_error",

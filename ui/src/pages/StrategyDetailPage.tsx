@@ -25,13 +25,10 @@ import {
   Radio,
   RadioGroup,
   Checkbox,
-  Tab,
   TextField,
   Accordion,
   AccordionSummary,
   AccordionDetails,
-  useMediaQuery,
-  useTheme,
 } from '@mui/material';
 import {
   ArrowBack as BackIcon,
@@ -40,26 +37,9 @@ import {
   ExpandMore as ExpandMoreIcon,
 } from '@mui/icons-material';
 import { api } from '../api/client';
-import { EntryStrategyFull, SuggestRevisionResponse, VersionItem, EvaluateStrategyResponse, OpportunityEvaluation, TradingSuitabilityItem } from '../types';
+import { EntryStrategyFull, SuggestRevisionResponse, EvaluateStrategyResponse, OpportunityEvaluation, TradingSuitabilityItem } from '../types';
 import { ResponsiveDialog } from '../components/ResponsiveDialog';
-import { ResponsiveTabs } from '../components/ResponsiveTabs';
 import { ResponsiveToolbar } from '../components/ResponsiveToolbar';
-import { MobileVersionHistory } from '../components/entry-strategies/MobileVersionHistory';
-
-interface TabPanelProps {
-  children?: React.ReactNode;
-  index: number;
-  value: number;
-}
-
-function TabPanel(props: TabPanelProps) {
-  const { children, value, index, ...other } = props;
-  return (
-    <div role="tabpanel" hidden={value !== index} {...other}>
-      {value === index && <Box sx={{ pt: 2 }}>{children}</Box>}
-    </div>
-  );
-}
 
 export default function StrategyDetailPage() {
   const { symbol } = useParams<{ symbol: string }>();
@@ -67,20 +47,6 @@ export default function StrategyDetailPage() {
   const [strategy, setStrategy] = useState<EntryStrategyFull | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [tabValue, setTabValue] = useState(0);
-
-  const theme = useTheme();
-  const isMobile = useMediaQuery(theme.breakpoints.down('sm'));
-
-  // Version history state
-  const [versions, setVersions] = useState<VersionItem[]>([]);
-  const [versionsLoading, setVersionsLoading] = useState(false);
-  const [versionsError, setVersionsError] = useState('');
-  const [restoreDialogOpen, setRestoreDialogOpen] = useState(false);
-  const [selectedVersion, setSelectedVersion] = useState<VersionItem | null>(null);
-  const [restoreLoading, setRestoreLoading] = useState(false);
-  const [restoreSuccess, setRestoreSuccess] = useState('');
-  const [restoreError, setRestoreError] = useState('');
 
   // Evaluate state
   const [evaluating, setEvaluating] = useState(false);
@@ -117,12 +83,6 @@ export default function StrategyDetailPage() {
     }
   }, [symbol]);
 
-  useEffect(() => {
-    if (tabValue === 1 && symbol) {
-      fetchVersionHistory();
-    }
-  }, [tabValue, symbol]);
-
   const fetchStrategy = async () => {
     if (!symbol) return;
     setLoading(true);
@@ -134,20 +94,6 @@ export default function StrategyDetailPage() {
       setError(err instanceof Error ? err.message : 'Failed to load strategy');
     } finally {
       setLoading(false);
-    }
-  };
-
-  const fetchVersionHistory = async () => {
-    if (!symbol) return;
-    setVersionsLoading(true);
-    setVersionsError('');
-    try {
-      const data = await api.getVersionHistory(decodeURIComponent(symbol));
-      setVersions(data.versions);
-    } catch (err) {
-      setVersionsError(err instanceof Error ? err.message : 'Failed to load version history');
-    } finally {
-      setVersionsLoading(false);
     }
   };
 
@@ -276,31 +222,6 @@ export default function StrategyDetailPage() {
       setApplyError(err instanceof Error ? err.message : 'Failed to apply revisions');
     } finally {
       setApplyLoading(false);
-    }
-  };
-
-  const handleRestoreClick = (version: VersionItem) => {
-    setSelectedVersion(version);
-    setRestoreDialogOpen(true);
-  };
-
-  const handleConfirmRestore = async () => {
-    if (!symbol || !selectedVersion) return;
-    setRestoreLoading(true);
-    setRestoreSuccess('');
-    try {
-      const result = await api.restoreVersion(decodeURIComponent(symbol), selectedVersion.id);
-      setRestoreSuccess(`Restored to version ${result.restored_to_version}`);
-      setTimeout(() => {
-        setRestoreDialogOpen(false);
-        setSelectedVersion(null);
-        fetchVersionHistory();
-        fetchStrategy();
-      }, 1500);
-    } catch (err) {
-      setRestoreError(err instanceof Error ? err.message : 'Failed to restore version');
-    } finally {
-      setRestoreLoading(false);
     }
   };
 
@@ -554,113 +475,37 @@ export default function StrategyDetailPage() {
         </Box>
       </Paper>
 
-      {/* Tabs */}
-      <Paper sx={{ mb: 3 }}>
-        <ResponsiveTabs
-          value={tabValue}
-          onChange={(_, v) => setTabValue(v)}
-          variant={isMobile ? 'scrollable' : 'standard'}
-          scrollButtons={isMobile ? 'auto' : false}
-        >
-          <Tab label="Entry Levels" />
-          <Tab label="Version History" />
-        </ResponsiveTabs>
-
-        <TabPanel value={tabValue} index={0}>
-          {/* Entry Levels */}
-          <Paper sx={{ p: 3 }}>
-            <Typography variant="h6" gutterBottom>
-              Entry Levels
-            </Typography>
-            <TableContainer sx={{ maxWidth: '100%', overflowX: 'auto' }}>
-              <Table>
-                <TableHead>
-                  <TableRow>
-                    <TableCell>Level</TableCell>
-                    <TableCell>Price</TableCell>
-                    <TableCell>Status</TableCell>
-                  </TableRow>
-                </TableHead>
-                <TableBody>
-                  {strategy.levels.map((level) => (
-                    <TableRow key={level.level_no}>
-                      <TableCell>Level {level.level_no}</TableCell>
-                      <TableCell>₹{level.price.toFixed(2)}</TableCell>
-                      <TableCell>
-                        <Chip
-                          label={level.is_active ? 'Active' : 'Inactive'}
-                          color={level.is_active ? 'success' : 'default'}
-                          size="small"
-                        />
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </TableContainer>
-          </Paper>
-        </TabPanel>
-
-        <TabPanel value={tabValue} index={1}>
-          {/* Version History */}
-          <Box sx={{ p: 3 }}>
-            {versionsLoading ? (
-              <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}>
-                <CircularProgress />
-              </Box>
-            ) : versionsError ? (
-              <Alert severity="error">{versionsError}</Alert>
-            ) : versions.length === 0 ? (
-              <Alert severity="info">No version history available</Alert>
-            ) : isMobile ? (
-              <MobileVersionHistory
-                versions={versions}
-                currentAllocation={strategy.allocated}
-                loading={versionsLoading}
-                error={versionsError}
-                onRestore={handleRestoreClick}
-              />
-            ) : (
-              <TableContainer sx={{ maxWidth: '100%', overflowX: 'auto' }}>
-                <Table>
-                  <TableHead>
-                    <TableRow>
-                      <TableCell>Version</TableCell>
-                      <TableCell>Action</TableCell>
-                      <TableCell>Changes</TableCell>
-                      <TableCell>Created At</TableCell>
-                      <TableCell>Actions</TableCell>
-                    </TableRow>
-                  </TableHead>
-                  <TableBody>
-                    {versions.map((version) => (
-                      <TableRow key={version.id}>
-                        <TableCell>v{version.version_no}</TableCell>
-                        <TableCell>
-                          <Chip
-                            label={version.action}
-                            color={version.action === 'upload' ? 'primary' : version.action === 'revision' ? 'warning' : 'info'}
-                            size="small"
-                          />
-                        </TableCell>
-                        <TableCell>{version.changes_summary || '-'}</TableCell>
-                        <TableCell>{new Date(version.created_at).toLocaleString()}</TableCell>
-                        <TableCell>
-                          <Button
-                            size="small"
-                            onClick={() => handleRestoreClick(version)}
-                          >
-                            Restore
-                          </Button>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                  </TableBody>
-                </Table>
-              </TableContainer>
-            )}
-          </Box>
-        </TabPanel>
+      {/* Entry Levels */}
+      <Paper sx={{ p: 3, mb: 3 }}>
+        <Typography variant="h6" gutterBottom>
+          Entry Levels
+        </Typography>
+        <TableContainer sx={{ maxWidth: '100%', overflowX: 'auto' }}>
+          <Table>
+            <TableHead>
+              <TableRow>
+                <TableCell>Level</TableCell>
+                <TableCell>Price</TableCell>
+                <TableCell>Status</TableCell>
+              </TableRow>
+            </TableHead>
+            <TableBody>
+              {strategy.levels.map((level) => (
+                <TableRow key={level.level_no}>
+                  <TableCell>Level {level.level_no}</TableCell>
+                  <TableCell>₹{level.price.toFixed(2)}</TableCell>
+                  <TableCell>
+                    <Chip
+                      label={level.is_active ? 'Active' : 'Inactive'}
+                      color={level.is_active ? 'success' : 'default'}
+                      size="small"
+                    />
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </TableContainer>
       </Paper>
 
       {/* Metadata */}
@@ -849,36 +694,6 @@ export default function StrategyDetailPage() {
         </DialogActions>
       </ResponsiveDialog>
 
-      {/* Restore Version Dialog */}
-      <ResponsiveDialog open={restoreDialogOpen} onClose={() => setRestoreDialogOpen(false)}>
-        <DialogTitle>Restore Version</DialogTitle>
-        <DialogContent>
-          {restoreSuccess ? (
-            <Alert severity="success">{restoreSuccess}</Alert>
-          ) : (
-            <Typography>
-              Are you sure you want to restore to version {selectedVersion?.version_no}?
-              This will overwrite the current entry levels.
-            </Typography>
-          )}
-          {restoreError && (
-            <Alert severity="error" sx={{ mt: 2 }}>{restoreError}</Alert>
-          )}
-        </DialogContent>
-        <DialogActions>
-          <Button onClick={() => setRestoreDialogOpen(false)} disabled={!!restoreSuccess}>
-            Cancel
-          </Button>
-          <Button
-            onClick={handleConfirmRestore}
-            variant="contained"
-            color="warning"
-            disabled={restoreLoading || !!restoreSuccess}
-          >
-            {restoreLoading ? 'Restoring...' : 'Restore'}
-          </Button>
-        </DialogActions>
-      </ResponsiveDialog>
     </Box>
   );
 }

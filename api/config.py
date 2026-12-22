@@ -14,6 +14,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+from db.database import DATABASE_URL as RESOLVED_DATABASE_URL  # noqa: E402
+
 
 class ConfigError(Exception):
     """Raised when required configuration is missing in production mode."""
@@ -135,10 +137,12 @@ if not _UPSTOX_TOKEN:
 # Database Configuration
 # ============================================================================
 
-DATABASE_URL = _get_env("DATABASE_URL")
-
-if IS_PROD and not DATABASE_URL:
+if IS_PROD and not _get_env("DATABASE_URL"):
     raise ConfigError("DATABASE_URL must be set in production")
+
+# Canonical URL from db.database (plain mysql:// is normalized to PyMySQL and
+# utf8mb4). Never log this value because it may contain credentials.
+DATABASE_URL = RESOLVED_DATABASE_URL
 
 # ============================================================================
 # Broker API Keys
@@ -159,23 +163,25 @@ UPSTOX_REDIRECT_URI = _get_env(
 )
 
 # ============================================================================
-# AI Provider Keys (Optional)
-# ============================================================================
-
-GEMINI_API_KEY = _get_env("GEMINI_API_KEY")
-GROQ_API_KEY = _get_env("GROQ_API_KEY")
-
-# ============================================================================
 # Admin Bootstrap
 # ============================================================================
 
 BOOTSTRAP_ADMIN_EMAIL = _get_env("BOOTSTRAP_ADMIN_EMAIL")
+BOOTSTRAP_ADMIN_PASSWORD = _get_env("BOOTSTRAP_ADMIN_PASSWORD")
 
 # ============================================================================
 # Logging Configuration
 # ============================================================================
 
 LOG_LEVEL = _get_env("LOG_LEVEL", "INFO" if IS_DEV else "INFO")
+
+# =============================================================================
+# Build / deployment metadata (safe to expose; never include secrets)
+# =============================================================================
+
+APP_VERSION = _get_env("APP_VERSION", "0.2.0")
+BUILD_COMMIT = _get_env("BUILD_COMMIT", "dev")
+BUILD_TIME = _get_env("BUILD_TIME", "")
 
 # ============================================================================
 # CORS Configuration

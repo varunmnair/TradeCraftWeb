@@ -117,6 +117,47 @@ def test_idempotency_claim_replays_completed_request(placement_factory):
     assert second["replayed"] is True
     assert "ABC" in second["record"]["result_json"]
 
+    replayed = guard.replay_if_completed(
+        user_id=7,
+        idempotency_key=key,
+        request_hash_value=fingerprint,
+    )
+    assert replayed is not None
+    assert replayed["replayed"] is True
+    assert replayed["results"][0]["symbol"] == "ABC"
+
+
+def test_partial_placement_replays_successful_outcome_instead_of_duplicating(placement_factory):
+    guard = PlacementGuardService(placement_factory)
+    guard.claim(
+        user_id=7,
+        idempotency_key="partial-key",
+        request_hash_value="hash-a",
+        context=_context(),
+    )
+    guard.complete(
+        user_id=7,
+        idempotency_key="partial-key",
+        status="partial",
+        result={
+            "results": [
+                {"symbol": "ABC", "status": "Success"},
+                {"symbol": "XYZ", "status": "Failed"},
+            ]
+        },
+    )
+
+    replayed = guard.claim(
+        user_id=7,
+        idempotency_key="partial-key",
+        request_hash_value="hash-a",
+        context=_context(),
+    )
+
+    assert replayed["claimed"] is False
+    assert replayed["replayed"] is True
+    assert "ABC" in replayed["record"]["result_json"]
+
 
 def test_idempotency_key_reuse_with_different_request_is_rejected(placement_factory):
     guard = PlacementGuardService(placement_factory)
@@ -230,6 +271,39 @@ def test_timeout_is_classified_as_uncertain_and_not_retried():
     assert results[0]["status"] == "Uncertain"
     assert broker.calls == 1
     assert session.refreshed == 1
+
+
+def test_unresolved_placement_blocks_new_keys_only_for_same_session_and_connection(placement_factory):
+    guard = PlacementGuardService(placement_factory)
+    guard.claim(
+        user_id=7,
+        idempotency_key="uncertain-scope",
+        request_hash_value="hash-a",
+        context=_context(42),
+    )
+    assert guard.has_unresolved_placement(
+        user_id=7, session_id="session-1", broker_connection_id=42
+    )
+
+    guard.complete(
+        user_id=7,
+        idempotency_key="uncertain-scope",
+        status="uncertain",
+        result={"results": [{"status": "Uncertain"}]},
+    )
+
+    assert guard.has_unresolved_placement(
+        user_id=7, session_id="session-1", broker_connection_id=42
+    )
+    assert not guard.has_unresolved_placement(
+        user_id=7, session_id="session-1", broker_connection_id=99
+    )
+    assert not guard.has_unresolved_placement(
+        user_id=7, session_id="session-2", broker_connection_id=42
+    )
+    assert not guard.has_unresolved_placement(
+        user_id=8, session_id="session-1", broker_connection_id=42
+    )
 
 
 def test_classify_broker_error_distinguishes_definitive_failures():

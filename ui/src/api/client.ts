@@ -36,8 +36,6 @@ import {
   SuggestRevisionResponse,
   ApplyRevisionResponse,
   UploadHistoryResponse,
-  VersionListResponse,
-  RestoreVersionResponse,
   BulkSuggestRevisionResponse,
   BulkApplyRevisionResponse,
   LifecycleTransitionResult,
@@ -814,20 +812,6 @@ class ApiClient {
   async getUploadHistory(limit?: number): Promise<UploadHistoryResponse> {
     const params = limit ? `?limit=${limit}` : '';
     return this.request<UploadHistoryResponse>(`/entry-strategies/uploads${params}`);
-  }
-
-  async getVersionHistory(symbol: string, limit?: number): Promise<VersionListResponse> {
-    const params = limit ? `?limit=${limit}` : '';
-    return this.request<VersionListResponse>(`/entry-strategies/${encodeURIComponent(symbol)}/versions${params}`);
-  }
-
-  async restoreVersion(symbol: string, versionId: number): Promise<RestoreVersionResponse> {
-    return this.request<RestoreVersionResponse>(
-      `/entry-strategies/${encodeURIComponent(symbol)}/restore/${versionId}`,
-      {
-        method: 'POST',
-      }
-    );
   }
 
   async evaluateStrategy(symbol: string): Promise<EvaluateStrategyResponse> {

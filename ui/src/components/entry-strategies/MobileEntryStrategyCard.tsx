@@ -18,7 +18,6 @@ interface MobileEntryStrategyCardProps {
   delta: number | null;
   onEdit: (strategy: EntryStrategySummary) => void;
   onOpenDetail: (symbol: string) => void;
-  onViewHistory: (strategy: EntryStrategySummary) => void;
   primaryFields?: string[];
   detailFields?: string[];
 }
@@ -56,7 +55,6 @@ function MobileEntryStrategyCardBase({
   delta,
   onEdit,
   onOpenDetail,
-  onViewHistory,
   primaryFields,
   detailFields,
 }: MobileEntryStrategyCardProps) {
@@ -146,7 +144,6 @@ function MobileEntryStrategyCardBase({
           <Box sx={{ display: 'flex', gap: 1, flexWrap: 'wrap', mt: 1.5 }}>
             <Button size="small" variant="outlined" onClick={() => onEdit(strategy)}>Edit</Button>
             <Button size="small" variant="text" onClick={() => onOpenDetail(strategy.symbol)}>Full Details</Button>
-            <Button size="small" variant="text" onClick={() => onViewHistory(strategy)}>Version History</Button>
           </Box>
         </Box>
       )}

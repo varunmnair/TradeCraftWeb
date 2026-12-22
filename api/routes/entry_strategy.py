@@ -7,19 +7,27 @@ import logging
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from api.dependencies import get_current_user, get_db_session
+from api.dependencies import (
+    get_current_user,
+    get_db_session,
+    require_trading_enabled,
+)
 from api.errors import ServiceError
 from api.schemas.entry_strategy import (
+    ActivateStrategyRequest,
     ApplyRevisionRequest,
     ApplyRevisionResponse,
+    BulkActivateRequest,
     BulkApplyRevisionRequest,
     BulkApplyRevisionResponse,
     BulkApplyRevisionResult,
+    BulkLifecycleRequest,
+    BulkLifecycleResponse,
     BulkSuggestRevisionItem,
     BulkSuggestRevisionRequest,
     BulkSuggestRevisionResponse,
@@ -34,13 +42,13 @@ from api.schemas.entry_strategy import (
     EntryStrategyUploadResponse,
     InlineUpdateRequest,
     InlineUpdateResponse,
-    RestoreVersionResponse,
+    LifecycleTransitionRequest,
+    LifecycleTransitionResult,
+    ReviewOpportunityRequest,
     SuggestedRevision,
     SuggestRevisionResponse,
     UploadHistoryItem,
     UploadHistoryResponse,
-    VersionItem,
-    VersionListResponse,
 )
 from core.auth.context import UserContext
 from core.runtime.session_registry import SessionRegistry
@@ -48,10 +56,10 @@ from db.models import (
     EntryLevel,
     EntryStrategy,
     EntryStrategyUpload,
-    EntryStrategyVersion,
 )
 
 router = APIRouter(prefix="/entry-strategies", tags=["entry-strategies"])
+logger = logging.getLogger("tradecraftx.entry_strategy")
 
 
 def _compute_averaging_rules_summary(rules_json: str | None) -> str | None:
@@ -66,6 +74,36 @@ def _compute_averaging_rules_summary(rules_json: str | None) -> str | None:
         return f"{legs} legs, buyback {buyback}, offset {trigger}"
     except (json.JSONDecodeError, TypeError):
         return None
+
+
+def _invalidate_candidates_for_symbols(
+    db: Session,
+    *,
+    user_id: int | None,
+    symbols: list[str],
+    broker_connection_id: int | None,
+) -> None:
+    """Mark candidate-generation results stale after current strategy edits.
+
+    The current entry_strategies/entry_levels rows remain authoritative; no
+    historical version snapshots are created.
+    """
+    if not user_id or not symbols:
+        return
+    from core.services.entry_opportunity_lifecycle import EntryOpportunityLifecycleService
+
+    try:
+        for symbol in {str(s).strip().upper() for s in symbols if s}:
+            EntryOpportunityLifecycleService._invalidate_candidate_results(
+                db,
+                user_id=user_id,
+                symbol=symbol,
+                broker_connection_id=broker_connection_id,
+            )
+    except Exception as exc:
+        # Do not block the strategy edit; stale-result safety is still enforced
+        # by watermark checks at placement time.
+        logger.warning("Candidate invalidation failed after strategy edit: %s", exc)
 
 
 def get_db():
@@ -151,23 +189,40 @@ def _require_active_connection_scope(
 
 @router.get("", response_model=EntryStrategyListResponse)
 def list_entry_strategies(
+    state: str | None = Query(
+        default=None,
+        description="Optional lifecycle filter: ACTIVE or BANKED. Omitted returns ALL for backward compatibility.",
+    ),
     db: Session = Depends(get_db),
     current_user: UserContext = Depends(get_current_user),
 ):
-    """List entry strategies scoped to the active broker connection."""
+    """List entry strategies scoped to the active broker connection.
+
+    Default behavior when `state` is omitted returns ALL strategies (backward compatible).
+    """
+    from core.services.entry_opportunity_lifecycle import EntryOpportunityLifecycleService
+    from db.models import UserTradingSettings
+
     connection_id, broker, broker_user_id = _require_active_connection_scope(
         current_user, db
     )
 
-    strategies = (
-        db.query(EntryStrategy)
-        .filter(
-            EntryStrategy.user_id == current_user.user_id,
-            EntryStrategy.broker == broker,
-            EntryStrategy.broker_user_id == broker_user_id,
-        )
-        .all()
+    query = db.query(EntryStrategy).filter(
+        EntryStrategy.user_id == current_user.user_id,
+        EntryStrategy.broker == broker,
+        EntryStrategy.broker_user_id == broker_user_id,
     )
+    if state:
+        normalized_state = EntryOpportunityLifecycleService.normalize_state(state)
+        query = query.filter(EntryStrategy.opportunity_state == normalized_state)
+    strategies = query.all()
+
+    settings = (
+        db.query(UserTradingSettings)
+        .filter(UserTradingSettings.user_id == current_user.user_id)
+        .first()
+    )
+    review_days = int(getattr(settings, "active_opportunity_review_days", 60) or 60)
 
     # Build holdings map from active session (if available)
     holdings_map = {}
@@ -272,12 +327,19 @@ def list_entry_strategies(
                 review_status=review_status,
                 last_evaluated_at=s.last_evaluated_at,
                 last_entry_revision_at=s.last_entry_revision_at,
+                opportunity_state=getattr(s, "opportunity_state", None) or "ACTIVE",
+                activated_at=getattr(s, "activated_at", None),
+                banked_at=getattr(s, "banked_at", None),
+                last_reviewed_at=getattr(s, "last_reviewed_at", None),
+                state_changed_at=getattr(s, "state_changed_at", None),
+                state_reason=getattr(s, "state_reason", None),
                 da_eligible=s.da_eligible,
                 da_status=s.da_status,
                 da_confidence_score=s.da_confidence_score,
                 da_last_evaluated_at=s.da_last_evaluated_at,
                 is_holding=is_holding,
                 holding_entry_level=holding_entry_level,
+                **EntryOpportunityLifecycleService.review_fields(s, review_days=review_days),
             )
         )
 
@@ -417,21 +479,16 @@ def update_entry_strategy_inline(
             updated_at=now,
         )
 
-    # Create version snapshot before entry level changes
-    if levels_changed and old_levels:
-        changes = [f for f in updated_fields if f.startswith("entry")]
-        _create_version(
-            db=db,
-            strategy=strategy,
-            action="inline_edit",
-            changes_summary=f"Inline edit: {', '.join(changes)}",
-            levels=old_levels,
-        )
-
     strategy.updated_at = now
     if levels_changed:
         strategy.last_entry_revision_at = now
 
+    _invalidate_candidates_for_symbols(
+        db,
+        user_id=current_user.user_id,
+        symbols=[strategy.symbol],
+        broker_connection_id=connection_id,
+    )
     db.commit()
 
     return InlineUpdateResponse(
@@ -499,9 +556,11 @@ def download_strategies_csv(
     current_user: UserContext = Depends(get_current_user),
 ):
     """
-    Download entry strategies as CSV for the active broker connection.
-    Use this to save your strategies or re-upload after editing.
+    Download Opportunity Bank strategies as CSV for the active broker connection.
+    Use this to save banked strategies or re-upload after editing.
     """
+    from core.services.entry_opportunity_lifecycle import OpportunityState
+
     connection_id, broker, broker_user_id = _require_active_connection_scope(
         current_user, db
     )
@@ -512,6 +571,7 @@ def download_strategies_csv(
             EntryStrategy.user_id == current_user.user_id,
             EntryStrategy.broker == broker,
             EntryStrategy.broker_user_id == broker_user_id,
+            EntryStrategy.opportunity_state == OpportunityState.BANKED.value,
         )
         .all()
     )
@@ -588,6 +648,155 @@ def get_da_config_endpoint():
     return get_da_config()
 
 
+def _raise_lifecycle_error(exc: Exception) -> None:
+    from core.services.entry_opportunity_lifecycle import LifecycleTransitionError
+
+    if isinstance(exc, LifecycleTransitionError):
+        raise ServiceError(
+            str(exc),
+            error_code=exc.reason_code,
+            http_status=409,
+            context=exc.details,
+        )
+    raise exc
+
+
+@router.post("/bulk-bank", response_model=BulkLifecycleResponse)
+def bulk_bank_entry_strategies(
+    body: BulkLifecycleRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Bulk move ACTIVE strategies to BANKED. Per-symbol validation; partial success allowed."""
+    require_trading_enabled(current_user)
+    from core.services.entry_opportunity_lifecycle import EntryOpportunityLifecycleService
+
+    connection_id, broker, broker_user_id = _require_active_connection_scope(current_user, db)
+    try:
+        out = EntryOpportunityLifecycleService.bulk_move_to_bank(
+            db,
+            user=current_user,
+            symbols=body.symbols,
+            reason=body.reason,
+            broker=broker,
+            broker_user_id=broker_user_id,
+            broker_connection_id=connection_id,
+        )
+        return BulkLifecycleResponse(**out)
+    except Exception as exc:
+        _raise_lifecycle_error(exc)
+
+
+@router.post("/bulk-activate", response_model=BulkLifecycleResponse)
+def bulk_activate_entry_strategies(
+    body: BulkActivateRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Bulk activate BANKED strategies. Per-symbol validation; partial success allowed."""
+    require_trading_enabled(current_user)
+    from core.services.entry_opportunity_lifecycle import EntryOpportunityLifecycleService
+
+    connection_id, broker, broker_user_id = _require_active_connection_scope(current_user, db)
+    items = [i.model_dump() for i in body.items]
+    try:
+        out = EntryOpportunityLifecycleService.bulk_activate(
+            db,
+            user=current_user,
+            items=items,
+            broker=broker,
+            broker_user_id=broker_user_id,
+            broker_connection_id=connection_id,
+        )
+        return BulkLifecycleResponse(**out)
+    except Exception as exc:
+        _raise_lifecycle_error(exc)
+
+
+@router.post("/{symbol}/bank", response_model=LifecycleTransitionResult)
+def bank_entry_strategy(
+    symbol: str,
+    body: LifecycleTransitionRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Move an ACTIVE strategy to BANKED after guardrail validation."""
+    require_trading_enabled(current_user)
+    from core.services.entry_opportunity_lifecycle import EntryOpportunityLifecycleService
+
+    connection_id, broker, broker_user_id = _require_active_connection_scope(current_user, db)
+    try:
+        out = EntryOpportunityLifecycleService.move_to_bank(
+            db,
+            user=current_user,
+            symbol=symbol,
+            reason=body.reason,
+            broker=broker,
+            broker_user_id=broker_user_id,
+            broker_connection_id=connection_id,
+        )
+        return LifecycleTransitionResult(**out)
+    except Exception as exc:
+        _raise_lifecycle_error(exc)
+
+
+@router.post("/{symbol}/activate", response_model=LifecycleTransitionResult)
+def activate_entry_strategy(
+    symbol: str,
+    body: ActivateStrategyRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Activate a BANKED strategy after guardrail and suitability validation."""
+    require_trading_enabled(current_user)
+    from core.services.entry_opportunity_lifecycle import EntryOpportunityLifecycleService
+
+    connection_id, broker, broker_user_id = _require_active_connection_scope(current_user, db)
+    try:
+        out = EntryOpportunityLifecycleService.activate(
+            db,
+            user=current_user,
+            symbol=symbol,
+            trading_type=body.trading_type,
+            approve_entry_levels=body.approve_entry_levels,
+            reason=body.reason,
+            review_notes=body.review_notes,
+            broker=broker,
+            broker_user_id=broker_user_id,
+            broker_connection_id=connection_id,
+        )
+        return LifecycleTransitionResult(**out)
+    except Exception as exc:
+        _raise_lifecycle_error(exc)
+
+
+@router.post("/{symbol}/review", response_model=LifecycleTransitionResult)
+def review_entry_strategy(
+    symbol: str,
+    body: ReviewOpportunityRequest,
+    db: Session = Depends(get_db),
+    current_user: UserContext = Depends(get_current_user),
+):
+    """Record explicit ACTIVE review approval; resets review clock only on this action."""
+    require_trading_enabled(current_user)
+    from core.services.entry_opportunity_lifecycle import EntryOpportunityLifecycleService
+
+    connection_id, broker, broker_user_id = _require_active_connection_scope(current_user, db)
+    try:
+        out = EntryOpportunityLifecycleService.review_opportunity(
+            db,
+            user=current_user,
+            symbol=symbol,
+            reason=body.notes,
+            broker=broker,
+            broker_user_id=broker_user_id,
+            broker_connection_id=connection_id,
+        )
+        return LifecycleTransitionResult(**out)
+    except Exception as exc:
+        _raise_lifecycle_error(exc)
+
+
 @router.get("/{symbol}", response_model=EntryStrategyFullSchema)
 def get_entry_strategy(
     symbol: str,
@@ -643,10 +852,20 @@ def get_entry_strategy(
         created_at=strategy.created_at,
         updated_at=strategy.updated_at,
         swing_eligible=strategy.swing_eligible,
+        swing_avg_volume=getattr(strategy, "swing_avg_volume", None),
+        swing_atr_percent=getattr(strategy, "swing_atr_percent", None),
+        swing_range_percent=getattr(strategy, "swing_range_percent", None),
+        swing_reasons=json.loads(strategy.swing_reasons) if strategy.swing_reasons else None,
         thesis_break_price=strategy.thesis_break_price,
         review_status=strategy.review_status,
         last_evaluated_at=strategy.last_evaluated_at,
         last_entry_revision_at=strategy.last_entry_revision_at,
+        opportunity_state=getattr(strategy, "opportunity_state", None) or "ACTIVE",
+        activated_at=getattr(strategy, "activated_at", None),
+        banked_at=getattr(strategy, "banked_at", None),
+        last_reviewed_at=getattr(strategy, "last_reviewed_at", None),
+        state_changed_at=getattr(strategy, "state_changed_at", None),
+        state_reason=getattr(strategy, "state_reason", None),
         da_eligible=strategy.da_eligible,
         da_status=strategy.da_status,
         da_last_evaluated_at=strategy.da_last_evaluated_at,
@@ -800,10 +1019,13 @@ async def upload_csv(
     db: Session = Depends(get_db),
     current_user: UserContext = Depends(get_current_user),
 ):
-    """Upload CSV to create/update entry strategies, scoped to the active broker connection."""
+    """Upload CSV to create/update Opportunity Bank strategies, scoped to the active broker connection."""
+    from core.services.entry_opportunity_lifecycle import OpportunityState
+
     connection_id, broker, broker_user_id = _require_active_connection_scope(
         current_user, db
     )
+    banked_state = OpportunityState.BANKED.value
 
     if not file.filename or not file.filename.endswith(".csv"):
         raise HTTPException(status_code=400, detail="File must be a CSV")
@@ -825,7 +1047,8 @@ async def upload_csv(
     deleted_count = 0
     now = datetime.utcnow()
 
-    # Delete old strategies not in the uploaded CSV (non-premium only)
+    # Delete old banked strategies not in the uploaded CSV (non-premium only).
+    # Active opportunities are never removed by a bank upload.
     if not current_user.is_premium:
         old_strategies = (
             db.query(EntryStrategy)
@@ -833,6 +1056,7 @@ async def upload_csv(
                 EntryStrategy.user_id == current_user.user_id,
                 EntryStrategy.broker == broker,
                 EntryStrategy.broker_user_id == broker_user_id,
+                EntryStrategy.opportunity_state == banked_state,
             )
             .all()
         )
@@ -862,18 +1086,11 @@ async def upload_csv(
             existing.quality = strategy_data.get("quality")
             existing.exchange = strategy_data.get("exchange", "NSE")
             existing.updated_at = now
-
-            old_levels = (
-                db.query(EntryLevel).filter(EntryLevel.strategy_id == existing.id).all()
-            )
-            if old_levels:
-                _create_version(
-                    db=db,
-                    strategy=existing,
-                    action="upload",
-                    changes_summary=f"CSV upload: {len(levels_dict)} levels",
-                    levels=old_levels,
-                )
+            if getattr(existing, "opportunity_state", None) != banked_state:
+                existing.opportunity_state = banked_state
+                existing.banked_at = now
+                existing.state_changed_at = now
+                existing.state_reason = "Uploaded to Opportunity Bank"
 
             db.query(EntryLevel).filter(EntryLevel.strategy_id == existing.id).delete()
 
@@ -898,6 +1115,10 @@ async def upload_csv(
                 exchange=strategy_data.get("exchange", "NSE"),
                 created_at=now,
                 updated_at=now,
+                opportunity_state=banked_state,
+                banked_at=now,
+                state_changed_at=now,
+                state_reason="Uploaded to Opportunity Bank",
             )
             db.add(new_strategy)
             db.flush()
@@ -921,6 +1142,12 @@ async def upload_csv(
         )
     )
 
+    _invalidate_candidates_for_symbols(
+        db,
+        user_id=current_user.user_id,
+        symbols=list(parsed_strategies.keys()),
+        broker_connection_id=connection_id,
+    )
     db.commit()
 
     _trigger_ohlcv_for_entry_strategies(list(parsed_strategies.keys()), current_user.user_id)
@@ -931,170 +1158,6 @@ async def upload_csv(
         updated_count=updated_count,
         deleted_count=deleted_count,
         errors=row_errors,
-        updated_at=now,
-    )
-
-
-def _create_version(
-    db: Session,
-    strategy: EntryStrategy,
-    action: str,
-    levels: list[EntryLevel],
-    changes_summary: str | None = None,
-    user_id: int | None = None,
-) -> EntryStrategyVersion:
-    """Create a version snapshot of entry levels."""
-    latest_version = (
-        db.query(EntryStrategyVersion)
-        .filter(EntryStrategyVersion.strategy_id == strategy.id)
-        .order_by(EntryStrategyVersion.version_no.desc())
-        .first()
-    )
-    version_no = (latest_version.version_no + 1) if latest_version else 1
-
-    snapshot = json.dumps(
-        [
-            {"level_no": level.level_no, "price": level.price, "is_active": level.is_active}
-            for level in levels
-        ]
-    )
-
-    version = EntryStrategyVersion(
-        user_id=user_id or strategy.user_id,
-        strategy_id=strategy.id,
-        version_no=version_no,
-        action=action,
-        levels_snapshot_json=snapshot,
-        changes_summary=changes_summary,
-    )
-    db.add(version)
-    return version
-
-
-@router.get("/{symbol}/versions", response_model=VersionListResponse)
-def get_version_history(
-    symbol: str,
-    limit: int = 20,
-    db: Session = Depends(get_db),
-    current_user: UserContext = Depends(get_current_user),
-):
-    """Get version history for a specific strategy, scoped to the active broker connection."""
-    connection_id, broker, broker_user_id = _require_active_connection_scope(
-        current_user, db
-    )
-
-    strategy = (
-        db.query(EntryStrategy)
-        .filter(
-            EntryStrategy.user_id == current_user.user_id,
-            EntryStrategy.broker == broker,
-            EntryStrategy.broker_user_id == broker_user_id,
-            EntryStrategy.symbol == symbol.upper(),
-        )
-        .first()
-    )
-
-    if not strategy:
-        raise HTTPException(status_code=404, detail="Strategy not found")
-
-    versions = (
-        db.query(EntryStrategyVersion)
-        .filter(EntryStrategyVersion.strategy_id == strategy.id)
-        .order_by(EntryStrategyVersion.version_no.desc())
-        .limit(limit)
-        .all()
-    )
-
-    return VersionListResponse(
-        versions=[
-            VersionItem(
-                id=v.id,
-                version_no=v.version_no,
-                action=v.action,
-                levels=[
-                    EntryLevelSchema(
-                        level_no=level["level_no"],
-                        price=level["price"],
-                        is_active=level.get("is_active", True),
-                    )
-                    for level in json.loads(v.levels_snapshot_json)
-                ],
-                changes_summary=v.changes_summary,
-                created_at=v.created_at,
-            )
-            for v in versions
-        ]
-    )
-
-
-@router.post("/{symbol}/restore/{version_id}", response_model=RestoreVersionResponse)
-def restore_version(
-    symbol: str,
-    version_id: int,
-    db: Session = Depends(get_db),
-    current_user: UserContext = Depends(get_current_user),
-):
-    """Restore a strategy to a previous version, scoped to the active broker connection."""
-    connection_id, broker, broker_user_id = _require_active_connection_scope(
-        current_user, db
-    )
-
-    strategy = (
-        db.query(EntryStrategy)
-        .filter(
-            EntryStrategy.user_id == current_user.user_id,
-            EntryStrategy.broker == broker,
-            EntryStrategy.broker_user_id == broker_user_id,
-            EntryStrategy.symbol == symbol.upper(),
-        )
-        .first()
-    )
-
-    if not strategy:
-        raise HTTPException(status_code=404, detail="Strategy not found")
-
-    version = (
-        db.query(EntryStrategyVersion)
-        .filter(
-            EntryStrategyVersion.strategy_id == strategy.id,
-            EntryStrategyVersion.id == version_id,
-        )
-        .first()
-    )
-
-    if not version:
-        raise HTTPException(status_code=404, detail="Version not found")
-
-    snapshot = json.loads(version.levels_snapshot_json)
-
-    db.query(EntryLevel).filter(EntryLevel.strategy_id == strategy.id).delete()
-
-    for level_data in snapshot:
-        db.add(
-            EntryLevel(
-                strategy_id=strategy.id,
-                level_no=level_data["level_no"],
-                price=level_data["price"],
-                is_active=level_data.get("is_active", True),
-            )
-        )
-
-    now = datetime.utcnow()
-    strategy.updated_at = now
-
-    _create_version(
-        db=db,
-        strategy=strategy,
-        action="restore",
-        changes_summary=f"Restored to version {version.version_no}",
-        levels=db.query(EntryLevel).filter(EntryLevel.strategy_id == strategy.id).all(),
-    )
-
-    db.commit()
-
-    return RestoreVersionResponse(
-        symbol=strategy.symbol,
-        restored_to_version=version.version_no,
         updated_at=now,
     )
 
@@ -1245,10 +1308,6 @@ def apply_revision(
     updated_level_nos: list[int] = []
     now = datetime.utcnow()
 
-    old_levels = (
-        db.query(EntryLevel).filter(EntryLevel.strategy_id == strategy.id).all()
-    )
-
     for item in payload.levels:
         if item.new_price <= 0:
             raise HTTPException(
@@ -1280,15 +1339,12 @@ def apply_revision(
     if payload.thesis_break_price is not None:
         strategy.thesis_break_price = payload.thesis_break_price
 
-    if old_levels:
-        _create_version(
-            db=db,
-            strategy=strategy,
-            action="revision",
-            changes_summary=f"Updated {len(updated_level_nos)} levels: {updated_level_nos}",
-            levels=old_levels,
-        )
-
+    _invalidate_candidates_for_symbols(
+        db,
+        user_id=current_user.user_id,
+        symbols=[strategy.symbol],
+        broker_connection_id=connection_id,
+    )
     db.commit()
 
     return ApplyRevisionResponse(
@@ -1537,10 +1593,6 @@ def apply_revision_bulk(
         now = datetime.utcnow()
 
         try:
-            old_levels = (
-                db.query(EntryLevel).filter(EntryLevel.strategy_id == strategy.id).all()
-            )
-
             for item in update.levels:
                 if item.new_price <= 0:
                     raise HTTPException(
@@ -1572,15 +1624,12 @@ def apply_revision_bulk(
             if update.thesis_break_price is not None:
                 strategy.thesis_break_price = update.thesis_break_price
 
-            if old_levels:
-                _create_version(
-                    db=db,
-                    strategy=strategy,
-                    action="revision_bulk",
-                    changes_summary=f"Bulk updated {len(updated_level_nos)} levels: {updated_level_nos}",
-                    levels=old_levels,
-                )
-
+            _invalidate_candidates_for_symbols(
+                db,
+                user_id=current_user.user_id,
+                symbols=[strategy.symbol],
+                broker_connection_id=connection_id,
+            )
             db.commit()
 
             results.append(
@@ -1629,6 +1678,7 @@ class EvaluateStrategyResponse(BaseModel):
     swing_atr_percent: float | None = None
     swing_range_percent: float | None = None
     swing_reasons: list[str] | None = None
+    average_daily_traded_value: float | None = None
     thesis_break_price: float | None = None
     last_evaluated_at: datetime | None = None
     reason: str | None = None
@@ -1677,6 +1727,7 @@ def evaluate_strategy(
     swing_atr_percent: float | None = None
     swing_range_percent: float | None = None
     swing_reasons: list[str] | None = None
+    average_daily_traded_value: float | None = None
 
     if candles and len(candles) >= 20:
         swing_svc = get_swing_eligibility_service()
@@ -1686,6 +1737,7 @@ def evaluate_strategy(
         swing_atr_percent = swing_result.get("atr_percent")
         swing_range_percent = swing_result.get("range_percent")
         swing_reasons = swing_result.get("reasons") or []
+        average_daily_traded_value = swing_result.get("average_daily_traded_value")
 
         updated_at = strategy.updated_at
         if updated_at and updated_at.tzinfo is not None:
@@ -1722,6 +1774,7 @@ def evaluate_strategy(
         swing_atr_percent=swing_atr_percent,
         swing_range_percent=swing_range_percent,
         swing_reasons=swing_reasons,
+        average_daily_traded_value=average_daily_traded_value,
         thesis_break_price=strategy.thesis_break_price,
         last_evaluated_at=now,
         reason=reason,
@@ -1774,6 +1827,7 @@ def evaluate_all_strategies(
         swing_atr_percent: float | None = None
         swing_range_percent: float | None = None
         swing_reasons: list[str] | None = None
+        average_daily_traded_value: float | None = None
 
         if candles and len(candles) >= 20:
             swing_result = swing_svc.evaluate(strategy.symbol, candles)
@@ -1782,6 +1836,7 @@ def evaluate_all_strategies(
             swing_atr_percent = swing_result.get("atr_percent")
             swing_range_percent = swing_result.get("range_percent")
             swing_reasons = swing_result.get("reasons") or []
+            average_daily_traded_value = swing_result.get("average_daily_traded_value")
 
             review_days = config.strategy_review_days
             updated_at = strategy.updated_at
@@ -1813,6 +1868,7 @@ def evaluate_all_strategies(
                 swing_atr_percent=swing_atr_percent,
                 swing_range_percent=swing_range_percent,
                 swing_reasons=swing_reasons,
+                average_daily_traded_value=average_daily_traded_value,
                 thesis_break_price=strategy.thesis_break_price,
                 last_evaluated_at=now,
                 reason=reason,

@@ -325,8 +325,12 @@ class AuthService:
                 is_premium=user.is_premium,
             )
 
-    def bootstrap_admin(self, admin_email: str) -> Optional[UserContext]:
-        """Bootstrap admin user from BOOTSTRAP_ADMIN_EMAIL env var."""
+    def bootstrap_admin(self, admin_email: str, password: Optional[str] = None) -> Optional[UserContext]:
+        """Bootstrap admin user from environment-based configuration.
+
+        A new admin account requires ``BOOTSTRAP_ADMIN_PASSWORD``. An existing
+        user can still be promoted with only ``BOOTSTRAP_ADMIN_EMAIL`` set.
+        """
         if not admin_email:
             return None
 
@@ -349,6 +353,13 @@ class AuthService:
             )
 
             if not user:
+                if not password:
+                    logger.warning(
+                        "Admin bootstrap skipped - BOOTSTRAP_ADMIN_PASSWORD is required "
+                        "to create a new admin user"
+                    )
+                    return None
+
                 user = models.User(
                     email=admin_email.lower(),
                     role="admin",
@@ -360,7 +371,7 @@ class AuthService:
                 identity = models.UserIdentity(
                     user_id=user.id,
                     provider="password",
-                    password_hash=hash_password("password123"),
+                    password_hash=hash_password(password),
                 )
                 session.add(identity)
 

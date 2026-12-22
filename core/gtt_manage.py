@@ -46,8 +46,10 @@ class GTTManager:
             or g.get("condition", {}).get("tradingsymbol"),
             "exchange": order_data.get("exchange")
             or g.get("condition", {}).get("exchange"),
-            "id": g.get("id"),
+            "id": g.get("id") or g.get("gtt_order_id") or order_data.get("id"),
             "status": g.get("status"),
+            "created_at": g.get("created_at") or order_data.get("created_at"),
+            "updated_at": g.get("updated_at") or order_data.get("updated_at"),
         }
 
         condition = g.get("condition") or {}
@@ -168,9 +170,51 @@ class GTTManager:
 
     # ──────────────── GTT Analysis ──────────────── #
     def analyze_gtt_buy_orders(self) -> List[Dict]:
+        return self.analyze_gtt_orders(side="BUY")
+
+    def _resolve_cmp(self, exchange: str, symbol: str, holdings_by_symbol: dict[str, dict]) -> float | None:
+        """Resolve CMP using holding last_price first, then CMPManager.
+
+        This matches the SELL protection/revision source (ExitRevisionService._resolve_cmp)
+        so BUY and SELL orders show consistent CMP values.
+        """
+        symbol_clean = str(symbol or "").replace("-BE", "").strip().upper()
+        holding = holdings_by_symbol.get(symbol_clean)
+        if isinstance(holding, dict):
+            last_price = holding.get("last_price")
+            try:
+                if last_price is not None and float(last_price) > 0:
+                    return float(last_price)
+            except (TypeError, ValueError):
+                pass
+
+        ltp = self.cmp_manager.get_cmp(exchange, symbol)
+        if ltp is None:
+            return None
         try:
+            value = float(ltp)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
+    def analyze_gtt_orders(self, side: str = "BUY") -> List[Dict]:
+        try:
+            requested_side = str(side or "BUY").strip().upper()
+            if requested_side not in {"BUY", "SELL", "ALL"}:
+                requested_side = "BUY"
             gtts = self.session.get_gtt_cache()
             logging.debug(f"=== GTT Cache: {len(gtts)} GTTs total ===")
+
+            holdings_by_symbol: dict[str, dict] = {}
+            try:
+                for holding in (self.session.get_holdings() or []):
+                    if not isinstance(holding, dict):
+                        continue
+                    sym = str(holding.get("tradingsymbol") or holding.get("symbol") or "").replace("-BE", "").strip().upper()
+                    if sym:
+                        holdings_by_symbol[sym] = holding
+            except Exception as e:
+                logging.debug(f"Could not load holdings for CMP resolution: {e}")
 
             orders = []
 
@@ -184,10 +228,9 @@ class GTTManager:
                     logging.debug(f"  -> Skipped: status is {details.get('status')}")
                     continue
 
-                if details.get("transaction_type") != self.broker.TRANSACTION_TYPE_BUY:
-                    logging.debug(
-                        f"  -> Skipped: transaction_type={details.get('transaction_type')} (not BUY)"
-                    )
+                tx = str(details.get("transaction_type") or "").upper()
+                if requested_side != "ALL" and tx != requested_side:
+                    logging.debug(f"  -> Skipped: transaction_type={tx} (wanted {requested_side})")
                     continue
 
                 symbol = details.get("symbol")
@@ -200,17 +243,22 @@ class GTTManager:
                     )
                     continue
 
-                ltp = self.cmp_manager.get_cmp(exchange, symbol)
+                ltp = self._resolve_cmp(exchange, symbol, holdings_by_symbol)
                 cmp_available = ltp is not None
-
-                logging.debug(f"  -> CMP for {symbol}: {ltp}")
-
                 variance = None
+                trigger_gap = None
                 buy_amount = None
+                estimated_proceeds = None
+                qty = details.get("qty")
                 if ltp is not None and trigger is not None and trigger > 0:
                     variance = round(((ltp - trigger) / trigger) * 100, 2)
-                    qty = details.get("qty")
-                    buy_amount = int(qty * ltp) if qty else None
+                    trigger_gap = round(((ltp - trigger) / ltp) * 100, 2) if ltp > 0 else None
+                    if qty:
+                        if tx == "SELL":
+                            estimated_proceeds = int(qty * (details.get("price") or trigger))
+                        else:
+                            # BUY regression guard: existing buy-amount semantics.
+                            buy_amount = int(qty * ltp)
 
                 orders.append(
                     {
@@ -220,14 +268,18 @@ class GTTManager:
                         "Trigger Price": trigger,
                         "LTP": ltp,
                         "Variance (%)": variance,
+                        "Trigger Gap (%)": trigger_gap,
                         "Qty": details.get("qty"),
                         "Buy Amount": buy_amount,
+                        "Estimated Proceeds": estimated_proceeds,
                         "cmp_available": cmp_available,
                         # Additive fields used by the mobile cards; no extra broker calls.
-                        "Side": details.get("transaction_type") or self.broker.TRANSACTION_TYPE_BUY,
+                        "Side": tx or requested_side,
                         "Order Status": details.get("status") or "active",
                         "Order Price": details.get("price"),
                         "Broker": getattr(self.broker, "broker_name", "unknown"),
+                        "Created At": details.get("created_at"),
+                        "Updated At": details.get("updated_at"),
                     }
                 )
 
@@ -235,7 +287,7 @@ class GTTManager:
             return sorted(orders, key=lambda x: x["Variance (%)"] or 0)
 
         except Exception as e:
-            logging.error(f"Error computing GTT buy order analysis: {e}")
+            logging.error(f"Error computing GTT order analysis: {e}")
             return []
 
     def get_duplicate_gtt_symbols(self) -> List[str]:

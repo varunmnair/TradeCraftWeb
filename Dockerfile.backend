@@ -1,10 +1,15 @@
-FROM python:3.11-slim
+﻿FROM python:3.11-slim
 
 WORKDIR /app
 
+ARG BUILD_COMMIT=dev
+ARG BUILD_TIME=
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    APP_MODE=prod
+    APP_MODE=prod \
+    BUILD_COMMIT=${BUILD_COMMIT} \
+    BUILD_TIME=${BUILD_TIME}
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -19,12 +24,16 @@ COPY api ./api
 COPY db ./db
 COPY core ./core
 COPY brokers ./brokers
-COPY agent ./agent
+COPY scripts ./scripts
 COPY alembic.ini .
 COPY alembic ./alembic
 
 # Create data directory
 RUN mkdir -p /app/data
 
-# Run migrations and start server
-CMD sh -c "python -m alembic upgrade head && uvicorn api.main:app --host 0.0.0.0 --port 8000"
+# Basic container healthcheck (process/HTTP liveness).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()" || exit 1
+
+# Wait for external DB (when configured), run migrations, then start server.
+CMD ["sh", "-c", "python scripts/wait_for_db.py && python -m alembic upgrade head && uvicorn api.main:app --host 0.0.0.0 --port 8000"]

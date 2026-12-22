@@ -28,11 +28,12 @@ Add these environment variables in Render dashboard:
 | Variable | Value | Description |
 |----------|-------|-------------|
 | `APP_MODE` | `prod` | Run in production mode |
-| `DATABASE_URL` | `sqlite:////app/data/tradecraftx.db` | Ephemeral SQLite path |
+| `DATABASE_URL` | `mysql+pymysql://user:password@host:3306/tradecraftweb` | External MySQL (PyMySQL); SQLite path also supported |
 | `JWT_SECRET` | `<generate-random-32-chars>` | Production JWT secret (min 32 chars) |
 | `TOKEN_ENCRYPTION_KEY` | `<generate-base64-32-byte-key>` | Encryption key for tokens |
 | `DEV_MODE` | `false` | **MUST be false in production** |
 | `BOOTSTRAP_ADMIN_EMAIL` | `admin@yourdomain.com` | First admin user email |
+| `BOOTSTRAP_ADMIN_PASSWORD` | `<generate-a-secure-random-password>` | Required only if bootstrap creates a new admin |
 
 ### Optional: Broker Credentials (for trading)
 
@@ -44,13 +45,6 @@ Add these environment variables in Render dashboard:
 | `UPSTOX_API_KEY` | Your Upstox API key |
 | `UPSTOX_API_SECRET` | Your Upstox API secret |
 | `UPSTOX_REDIRECT_URI` | `https://your-service.onrender.com/brokers/upstox/callback` |
-
-### Optional: AI Features
-
-| Variable | Value |
-|----------|-------|
-| `GEMINI_API_KEY` | Your Google Gemini API key |
-| `GROQ_API_KEY` | Your Groq API key |
 
 ### Generating Secrets
 
@@ -152,4 +146,5 @@ curl -X POST https://your-service.onrender.com/auth/login \
 - [ ] APP_MODE=prod
 - [ ] DEV_MODE=false (NOT true)
 - [ ] BOOTSTRAP_ADMIN_EMAIL is set
+- [ ] BOOTSTRAP_ADMIN_PASSWORD is set if a new admin must be created
 - [ ] Broker redirect URIs updated to Render URL (if using broker features)

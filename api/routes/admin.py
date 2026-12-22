@@ -13,9 +13,11 @@ from api.dependencies import (
     JOB_OHLCV_REFRESH_SYMBOLS,
     JOB_SYMBOL_CATALOG_IMPORT,
     get_auth_service,
+    get_db_session,
     get_global_cmp_manager,
     get_job_runner,
     get_session_manager,
+    get_session_registry,
     get_symbol_catalog_service,
     require_admin,
 )
@@ -418,3 +420,40 @@ def refresh_ohlcv(
     )
 
     return {"job_id": job_id, "symbols_count": len(symbol_list)}
+
+
+@router.get("/persistence/metrics")
+def persistence_metrics(
+    db=Depends(get_db_session),
+    current_user: UserContext = Depends(require_admin),
+):
+    """Row counts for persistence tables. Admin only."""
+    from core.services.persistence_maintenance_service import get_persistence_metrics
+
+    return {"tables": get_persistence_metrics(db)}
+
+
+@router.post("/persistence/maintenance")
+def run_maintenance(
+    current_user: UserContext = Depends(require_admin),
+    session_registry=Depends(get_session_registry),
+):
+    """Run approved safe retention cleanup on demand. Admin only.
+
+    Never deletes unresolved/uncertain order placements or active sessions.
+    """
+    from core.audit import log_audit
+    from core.services.persistence_maintenance_service import (
+        run_persistence_maintenance,
+    )
+
+    result = run_persistence_maintenance(
+        active_session_ids=session_registry.active_session_ids()
+    )
+    log_audit(
+        action="admin.persistence_maintenance",
+        user=current_user,
+        resource_type="database",
+        metadata={"deleted": result.get("deleted", {})},
+    )
+    return result

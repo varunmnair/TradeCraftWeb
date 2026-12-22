@@ -3,7 +3,7 @@ from datetime import date, datetime
 from typing import Dict, List, Optional
 
 from db.database import SessionLocal
-from db.models import EntryStrategy, UserTrade
+from db.models import EntryStrategy
 
 MAX_HISTORY_DAYS = 400
 
@@ -82,15 +82,20 @@ class HoldingsAnalyzer:
 
         db = SessionLocal()
         try:
+            from core.services.trade_history_ingestion import query_trades_for_account
+
             logging.info(
                 f"[TRADES_DB] Querying trades: "
                 f"user_id={self.user_record_id}, "
-                f"broker={self.broker_name}"
+                f"broker={self.broker_name}, "
+                f"account={self.user_id}"
             )
 
-            trades = db.query(UserTrade).filter(
-                UserTrade.user_id == self.user_record_id,
-                UserTrade.broker == self.broker_name,
+            trades = query_trades_for_account(
+                db,
+                user_id=self.user_record_id,
+                broker=self.broker_name,
+                broker_account_id=self.user_id,
             ).all()
 
             logging.info(f"[TRADES_DB] Found {len(trades)} raw trade rows from DB")

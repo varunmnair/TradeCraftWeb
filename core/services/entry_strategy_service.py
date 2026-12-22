@@ -33,7 +33,14 @@ class EntryStrategyService:
         broker: str = None,
         broker_user_id: str = None,
         connection_broker_user_id: str = None,
+        opportunity_states: list[str] | None = None,
     ) -> list[dict[str, Any]]:
+        """Load entry levels for user/broker scope.
+
+        opportunity_states: explicit lifecycle filter (e.g. ["ACTIVE"]). When omitted,
+        all states are returned for backward compatibility and management/review consumers.
+        Candidate generation must pass ["ACTIVE"].
+        """
         db = self._fresh_session()
         owns_session = self._db is None
         try:
@@ -51,6 +58,10 @@ class EntryStrategyService:
                     filters.append(EntryStrategy.broker_user_id == connection_broker_user_id)
                 filters.append(EntryStrategy.broker_user_id.is_(None))
                 query = query.filter(or_(*filters))
+            if opportunity_states:
+                normalized = [str(s).strip().upper() for s in opportunity_states if str(s).strip()]
+                if normalized:
+                    query = query.filter(EntryStrategy.opportunity_state.in_(normalized))
 
             strategies = query.all()
 

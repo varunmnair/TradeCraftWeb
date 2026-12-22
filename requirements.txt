@@ -2,13 +2,11 @@ fastapi
 uvicorn
 pandas
 python-dotenv
-typer
 kiteconnect
 requests
-google-genai
 upstox-python-sdk
-groq
 SQLAlchemy
+PyMySQL
 alembic
 pytest
 email-validator

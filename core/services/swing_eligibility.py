@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 import pandas as pd
 
@@ -46,8 +46,11 @@ class SwingEligibilityService:
             "ema50": None,
             "atr14": None,
             "avg_volume_20": None,
+            "average_daily_traded_value": None,
             "high_60d": None,
             "low_60d": None,
+            "range_high": None,
+            "range_low": None,
             "atr_percent": None,
             "range_percent": None,
             "reasons": [],
@@ -87,19 +90,34 @@ class SwingEligibilityService:
         atr14 = float(tr.rolling(window=cfg.atr_period).mean().iloc[-1])
         result["atr14"] = atr14
 
-        # 20-day average volume
+        # Average volume over configured lookback
         recent_volumes = volume_series.tail(cfg.volume_average_days)
         avg_volume = float(recent_volumes.mean()) if len(recent_volumes) > 0 else 0.0
         result["avg_volume_20"] = avg_volume
 
-        # 60-day high/low
-        high_60d = float(high_series.max())
-        low_60d = float(low_series.min())
-        result["high_60d"] = high_60d
-        result["low_60d"] = low_60d
+        # Average daily traded value (diagnostic only; not a hard gate yet)
+        recent_window = df.tail(cfg.volume_average_days).copy()
+        recent_close = pd.to_numeric(recent_window["close"], errors="coerce")
+        recent_volume = pd.to_numeric(recent_window.get("volume", 0), errors="coerce").fillna(0)
+        daily_traded_value = recent_close * recent_volume
+        avg_daily_traded_value = (
+            float(daily_traded_value.mean()) if len(daily_traded_value) > 0 else 0.0
+        )
+        result["average_daily_traded_value"] = round(avg_daily_traded_value, 2)
+
+        # Explicit range lookback (configured trading sessions; default 60)
+        range_window = df.tail(cfg.range_analysis_days)
+        range_high = float(pd.to_numeric(range_window["high"], errors="coerce").max())
+        range_low = float(pd.to_numeric(range_window["low"], errors="coerce").min())
+        result["high_60d"] = range_high
+        result["low_60d"] = range_low
+        result["range_high"] = range_high
+        result["range_low"] = range_low
 
         atr_percent = (atr14 / current_close * 100) if current_close > 0 else 0.0
-        range_percent = ((high_60d - low_60d) / current_close * 100) if current_close > 0 else 0.0
+        range_percent = (
+            ((range_high - range_low) / current_close * 100) if current_close > 0 else 0.0
+        )
         result["atr_percent"] = round(atr_percent, 2)
         result["range_percent"] = round(range_percent, 2)
 

@@ -1,0 +1,17 @@
+﻿# Example Caddy reverse proxy for TradeCraftWeb (OCI / public HTTPS).
+# Replace tradecraft.example.com with your domain and ensure DNS/firewall allow 80/443.
+# Caddy terminates HTTPS and forwards to the single FastAPI container on localhost:8000.
+
+tradecraft.example.com {
+    encode zstd gzip
+
+    # Preserve OAuth callback paths (/brokers/zerodha/callback, /brokers/upstox/callback)
+    # and support WebSocket upgrades automatically.
+    reverse_proxy 127.0.0.1:8000
+
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy strict-origin-when-cross-origin
+        X-Frame-Options SAMEORIGIN
+    }
+}

@@ -62,6 +62,7 @@ def holdings_analyze_status(
         user_id=current_user.user_id,
         broker=broker_name,
         holdings_symbols=symbols,
+        broker_account_id=context.broker_user_id,
     )
 
 
@@ -92,6 +93,7 @@ def analyze_holdings(
         user_id=current_user.user_id,
         broker=broker_name,
         holdings_symbols=symbols,
+        broker_account_id=context.broker_user_id,
     )
 
     if not readiness["ready_to_analyze"]:

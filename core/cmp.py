@@ -30,7 +30,7 @@ class CMPManager:
     def _round_cmp(self, value: float | None) -> float | None:
         if value is None:
             return None
-        return round(value, 1)
+        return round(value, 2)
 
     # ──────────────── Symbol Collection ──────────────── #
     def _collect_symbols(self, holdings, gtts, entry_levels):

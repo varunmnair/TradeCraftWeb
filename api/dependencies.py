@@ -12,12 +12,15 @@ from core.runtime.job_runner import JobRunner
 from core.runtime.session_registry import SessionRegistry
 from core.security.confirm_token_store import ConfirmTokenStore, get_confirm_store
 from core.security.jwt import TokenError
-from core.services.ai_service import AIService
 from core.services.auth_service import AuthService
 from core.services.broker_auth_service import BrokerAuthStateService
 from core.services.broker_connection_service import BrokerConnectionService
 from core.services.broker_session_orchestrator import BrokerSessionOrchestrator
 from core.services.entry_plan_service import EntryPlanService
+from core.services.exit_candidate_service import (
+    ExitCandidateService,
+    InvalidTradingTypeError,
+)
 from core.services.gtt_service import GTTService
 from core.services.holdings_service import HoldingsService
 from core.services.ohlcv_refresh_service import OhlcvRefreshService
@@ -26,6 +29,7 @@ from core.services.risk_service import RiskService
 from core.services.session_service import SessionService
 from core.services.symbol_catalog_service import SymbolCatalogService
 from core.services.trades_service import TradesService, get_trades_service
+from core.services.trading_capital_service import TradingCapitalService
 from core.services.ui_configuration_service import UiConfigurationService
 from core.session_manager import SessionManager
 from db.database import SessionLocal, get_db
@@ -41,6 +45,7 @@ JOB_SYMBOL_CATALOG_IMPORT = "symbol_catalog_import"
 JOB_OHLCV_REFRESH = "ohlcv_refresh"
 JOB_OHLCV_REFRESH_SYMBOLS = "ohlcv_refresh_symbols"
 JOB_CANDIDATE_GENERATE = "candidate_generate"
+JOB_EXIT_CANDIDATE_GENERATE = "exit_candidate_generate"
 
 
 _session_manager = SessionManager()
@@ -50,7 +55,6 @@ _holdings_service = HoldingsService(_session_registry)
 _entry_plan_service = EntryPlanService(_session_registry)
 _risk_service = RiskService(_session_registry)
 _gtt_service = GTTService(_session_registry)
-_ai_service = AIService(_session_registry)
 _broker_connection_service = BrokerConnectionService()
 _broker_auth_state_service = BrokerAuthStateService()
 _broker_session_orchestrator = BrokerSessionOrchestrator(
@@ -66,6 +70,8 @@ _job_runner = JobRunner(SessionLocal, session_registry=_session_registry)
 _trades_service = get_trades_service()
 _symbol_catalog_service = SymbolCatalogService()
 _ui_configuration_service = UiConfigurationService(db_session_factory=SessionLocal)
+_trading_capital_service = TradingCapitalService()
+_exit_candidate_service = ExitCandidateService()
 _global_cmp_manager = CMPManager(
     broker=None,
     session_manager=None,
@@ -102,7 +108,12 @@ def _sync_upstox_trades_job(payload: dict) -> dict:
     broker.set_session_context(session_manager=_session_manager, connection_id=connection_id)
 
     try:
-        result = _trades_service.sync_upstox_trades(user_id, broker, days)
+        result = _trades_service.sync_upstox_trades(
+            user_id,
+            broker,
+            days,
+            broker_account_id=connection.broker_user_id,
+        )
         return result
     except Exception as e:
         return {"error": str(e)}
@@ -219,6 +230,35 @@ def _register_jobs() -> None:
         JOB_CANDIDATE_GENERATE,
         lambda payload: _generate_candidate_job(payload),
     )
+    _job_runner.register_handler(
+        JOB_EXIT_CANDIDATE_GENERATE,
+        lambda payload: _generate_exit_candidate_job(payload),
+    )
+
+
+def _generate_exit_candidate_job(payload: dict) -> dict:
+    from core.exit_candidates import result_to_dict
+    from core.runtime.job_runner import JobExecutionError
+
+    session_id = payload["session_id"]
+    context = _session_registry.get_session(session_id)
+    if context is None:
+        raise JobExecutionError(
+            "Session not found or expired", error_code="session_not_found"
+        )
+
+    try:
+        result = _exit_candidate_service.generate(
+            context=context,
+            trading_type=payload.get("trading_type", "SWING"),
+            broker_connection_id=payload.get("broker_connection_id"),
+        )
+    except InvalidTradingTypeError as exc:
+        raise JobExecutionError(str(exc), error_code="invalid_exit_request") from exc
+    except ValueError as exc:
+        raise JobExecutionError(str(exc), error_code="invalid_exit_request") from exc
+
+    return result_to_dict(result)
 
 
 def _generate_candidate_job(payload: dict) -> dict:
@@ -232,22 +272,69 @@ def _generate_candidate_job(payload: dict) -> dict:
     session_cache.refresh_entry_levels()
 
     from core.candidate_service import EntryCandidateService
+    from db.database import SessionLocal
+    from db.models import EntryStrategy
 
     cmp_manager = session_cache.get_cmp_manager()
     holdings = session_cache.get_holdings()
     entry_levels = session_cache.get_entry_levels()
     gtt_cache = session_cache.get_gtt_cache()
 
+    # Phase 2: candidate generation is ACTIVE-only. Filter inputs before evaluation.
+    active_symbols: set[str] = set()
+    watermark: dict[str, dict] = {}
+    db = SessionLocal()
+    try:
+        user_id = getattr(context, "user_record_id", None)
+        broker_name = getattr(context, "broker_name", None)
+        broker_user_id = getattr(context, "broker_user_id", None)
+        if user_id is not None:
+            q = db.query(EntryStrategy).filter(EntryStrategy.user_id == user_id)
+            if broker_name:
+                q = q.filter(EntryStrategy.broker == broker_name)
+            if broker_user_id:
+                from sqlalchemy import or_
+
+                q = q.filter(
+                    or_(
+                        EntryStrategy.broker_user_id == broker_user_id,
+                        EntryStrategy.broker_user_id.is_(None),
+                    )
+                )
+            for s in q.all():
+                sym = str(s.symbol or "").strip().upper()
+                state = str(getattr(s, "opportunity_state", "ACTIVE") or "ACTIVE").upper()
+                watermark[sym] = {
+                    "opportunity_state": state,
+                    "state_changed_at": s.state_changed_at.isoformat() if s.state_changed_at else None,
+                    "updated_at": s.updated_at.isoformat() if s.updated_at else None,
+                    "version": int(getattr(s, "id", 0) or 0),
+                }
+                if state == "ACTIVE":
+                    active_symbols.add(sym)
+    finally:
+        db.close()
+
+    filtered_entry_levels = [
+        e for e in (entry_levels or [])
+        if str(e.get("symbol") or "").strip().upper() in active_symbols
+    ]
+
     service = EntryCandidateService(
         broker=context.broker,
         cmp_manager=cmp_manager,
         holdings=holdings,
-        entry_levels=entry_levels,
+        entry_levels=filtered_entry_levels,
         gtt_cache=gtt_cache,
     )
 
     result = service.generate()
-    return EntryCandidateService.result_to_dict(result)
+    out = EntryCandidateService.result_to_dict(result)
+    out["stale"] = False
+    out["staleness"] = {"invalidated_symbols": [], "updated_at": None, "reason": None}
+    out["strategy_watermark"] = watermark
+    out["generated_for_broker_connection_id"] = getattr(context, "trading_broker_connection_id", None)
+    return out
 
 
 _register_jobs()
@@ -289,10 +376,6 @@ def get_placement_guard() -> PlacementGuardService:
     return _placement_guard
 
 
-def get_ai_service() -> AIService:
-    return _ai_service
-
-
 def get_job_runner() -> JobRunner:
     return _job_runner
 
@@ -323,6 +406,14 @@ def get_symbol_catalog_service() -> SymbolCatalogService:
 
 def get_ui_configuration_service() -> UiConfigurationService:
     return _ui_configuration_service
+
+
+def get_trading_capital_service() -> TradingCapitalService:
+    return _trading_capital_service
+
+
+def get_exit_candidate_service() -> ExitCandidateService:
+    return _exit_candidate_service
 
 
 def get_global_cmp_manager() -> CMPManager:

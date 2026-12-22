@@ -1,18 +1,23 @@
-services:
+﻿services:
   app:
+    env_file:
+      - .env
+      - .env.docker
     build:
       context: .
       dockerfile: Dockerfile
-    command: sh -c "python -m alembic upgrade head && uvicorn api.main:app --host 0.0.0.0 --port 8000"
+      args:
+        BUILD_COMMIT: ${BUILD_COMMIT:-local}
+        BUILD_TIME: ${BUILD_TIME:-}
     environment:
       - APP_MODE=prod
       - JWT_SECRET=dev-secret-change-in-production
       - ALLOW_INSECURE_TOKENS=1
       - COOKIE_SECURE=0
-      - DATABASE_URL=sqlite:////app/data/tradecraftx.db
       - CORS_ALLOWED_ORIGINS=http://localhost:8000,http://localhost:5173,http://127.0.0.1:5173
       - OAUTH_FRONTEND_ORIGIN=http://localhost:8000
-      - BOOTSTRAP_ADMIN_EMAIL=admin@tradecraft.com
+      - BOOTSTRAP_ADMIN_EMAIL=${BOOTSTRAP_ADMIN_EMAIL:-admin@tradecraft.com}
+      - BOOTSTRAP_ADMIN_PASSWORD=${BOOTSTRAP_ADMIN_PASSWORD:-}
       - UPSTOX_API_KEY=${UPSTOX_API_KEY}
       - UPSTOX_API_SECRET=${UPSTOX_API_SECRET}
       - UPSTOX_REDIRECT_URI=http://localhost:8000/brokers/upstox/callback
@@ -21,12 +26,11 @@ services:
       - KITE_REDIRECT_URI=http://localhost:8000/brokers/zerodha/callback
       - UPSTOX_ANALYTICS_TOKEN=${UPSTOX_ANALYTICS_TOKEN}
       - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY}
-      - GEMINI_API_KEY=${GEMINI_API_KEY}
-      - GROQ_API_KEY=${GROQ_API_KEY}
     volumes:
       - app_data:/app/data
     ports:
       - "8000:8000"
+    restart: unless-stopped
 
 volumes:
   app_data:

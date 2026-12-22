@@ -1,5 +1,6 @@
 """Regression tests for Zerodha GTT trigger-price normalization."""
 
+import copy
 from unittest.mock import MagicMock
 
 from brokers.zerodha_broker import ZerodhaBroker
@@ -120,5 +121,36 @@ def test_gtt_analysis_uses_condition_trigger_for_market_orders():
     assert by_symbol["SANDHAR"]["Trigger Price"] == 510
     assert by_symbol["SANDHAR"]["Variance (%)"] == -2.06
     assert by_symbol["SANDHAR"]["Buy Amount"] == 4995
+    assert by_symbol["SANDHAR"]["Trigger Gap (%)"] == -2.1
     assert by_symbol["GNFC"]["Trigger Price"] == 460
     assert all(order["Trigger Price"] > 0 for order in orders)
+
+
+def test_gtt_analysis_separates_sell_orders_and_uses_trigger_gap():
+    sell_gtt = copy.deepcopy(RAW_GTTS[1])
+    sell_gtt["id"] = 999999
+    sell_gtt["condition"]["trigger_values"] = [440]
+    sell_gtt["orders"][0]["transaction_type"] = "SELL"
+    sell_gtt["orders"][0]["price"] = 439
+
+    manager = GTTManager(
+        ZerodhaBroker(broker_user_id="NM9165", api_key="test_key"),
+        DummyCmpManager(),
+        DummySession([*_normalized_gtts(), sell_gtt]),
+    )
+
+    sell_orders = manager.analyze_gtt_orders("SELL")
+    buy_orders = manager.analyze_gtt_buy_orders()
+    all_orders = manager.analyze_gtt_orders("ALL")
+
+    assert [order["Side"] for order in sell_orders] == ["SELL"]
+    sell = sell_orders[0]
+    assert sell["Symbol"] == "GNFC"
+    assert sell["Trigger Price"] == 440
+    assert sell["Variance (%)"] == 1.23
+    assert sell["Trigger Gap (%)"] == 1.21
+    assert sell["Order Price"] == 439
+    assert sell["Estimated Proceeds"] == 20 * 439
+    assert sell["Buy Amount"] is None
+    assert {order["Side"] for order in buy_orders} == {"BUY"}
+    assert len(all_orders) == 3

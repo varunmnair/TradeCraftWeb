@@ -20,7 +20,7 @@ from db import models
 
 logger = logging.getLogger("tradecraftx.placement")
 
-COMPLETED_STATUSES = {"completed", "queued"}
+COMPLETED_STATUSES = {"completed", "queued", "partial"}
 UNCERTAIN_PATTERNS = (
     r"\btimed?\s*out\b",
     r"timeout",
@@ -260,6 +260,68 @@ class PlacementGuardService:
             record.error_json = json.dumps({"message": error}) if error else None
             db.commit()
 
+    def replay_if_completed(
+        self,
+        *,
+        user_id: int,
+        idempotency_key: str,
+        request_hash_value: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Return a stored completed outcome without touching live broker state.
+
+        This is used before revalidation so a retried request with the same key can
+        replay successful/partial results even though the broker now shows the newly
+        placed orders.
+        """
+        with self._session_factory() as db:
+            record = (
+                db.query(models.OrderPlacement)
+                .filter(
+                    models.OrderPlacement.user_id == user_id,
+                    models.OrderPlacement.idempotency_key == idempotency_key,
+                )
+                .one_or_none()
+            )
+            if record is None:
+                return None
+            if record.request_hash != request_hash_value:
+                raise PlacementConflictError(
+                    "Idempotency key was already used for a different order request."
+                )
+            if record.status not in COMPLETED_STATUSES:
+                return None
+            return {
+                "results": (json.loads(record.result_json or "{}")).get("results", []),
+                "replayed": True,
+                "placement_status": record.status,
+            }
+
+    def has_unresolved_placement(
+        self,
+        *,
+        user_id: int,
+        session_id: str,
+        broker_connection_id: Optional[int] = None,
+    ) -> bool:
+        """Return True when a prior placement in this session has an unknown outcome.
+
+        A new idempotency key must not be allowed to place another protective SELL
+        order while an earlier request is still in flight or has an uncertain
+        outcome. The user must verify the broker app and start a fresh broker
+        session before another placement is allowed.
+        """
+        with self._session_factory() as db:
+            query = db.query(models.OrderPlacement).filter(
+                models.OrderPlacement.user_id == user_id,
+                models.OrderPlacement.session_id == session_id,
+                models.OrderPlacement.status.in_(("uncertain", "in_flight")),
+            )
+            if broker_connection_id is not None:
+                query = query.filter(
+                    models.OrderPlacement.broker_connection_id == broker_connection_id
+                )
+            return query.first() is not None
+
     def execute(
         self,
         *,
@@ -298,9 +360,15 @@ class PlacementGuardService:
             raise
 
         statuses = [str(r.get("status", "")).lower() for r in result.get("results", [])]
+        successes = [s for s in statuses if s in {"success", "completed", "placed"}]
+        failures = [s for s in statuses if s in {"fail", "failed"}]
         if "uncertain" in statuses:
             status = "uncertain"
-        elif any(s in {"fail", "failed"} for s in statuses):
+        elif successes and failures:
+            # Some orders reached the broker. Replaying the same key must return
+            # the recorded outcomes instead of placing the successful orders again.
+            status = "partial"
+        elif failures:
             status = "failed"
         else:
             status = "completed"

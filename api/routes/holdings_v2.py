@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import csv
-import io
 import logging
-from datetime import date, datetime
+from datetime import date
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
@@ -12,6 +10,14 @@ from pydantic import BaseModel
 from api.dependencies import get_current_user, get_session_registry
 from core.auth.context import UserContext
 from core.runtime.session_registry import SessionRegistry
+from core.services.trade_history_ingestion import (
+    TradeHistoryIngestionService,
+    load_trades_for_account,
+)
+from core.services.trade_history_parsers import (
+    map_upstox_trades,
+    parse_zerodha_tradebook_csv,
+)
 from core.session_data import SessionDataManager
 
 logger = logging.getLogger("tradecraftx.holdings")
@@ -30,6 +36,17 @@ class OrderHistoryStatusResponse(BaseModel):
     date_to: Optional[str] = None
     skipped_symbols: List[str] = []
     errors: List[str] = []
+    # Phase 2 structured import results (populated by upload/fetch).
+    broker_account: Optional[str] = None
+    imported_at: Optional[str] = None
+    records_received: Optional[int] = None
+    records_valid: Optional[int] = None
+    records_inserted: Optional[int] = None
+    records_updated: Optional[int] = None
+    records_duplicate: Optional[int] = None
+    records_rejected: Optional[int] = None
+    records_ambiguous: Optional[int] = None
+    warnings: List[str] = []
 
 
 class HoldingsResponse(BaseModel):
@@ -63,7 +80,7 @@ def get_holdings(
     dm = SessionDataManager(context)
 
     # Load from DB or fetch from broker
-    holdings = dm.load_or_refresh_holdings()
+    dm.load_or_refresh_holdings()
 
     # Enrich with order history data from session cache
     enriched = context.session_cache.get_holdings_enriched()
@@ -208,8 +225,11 @@ def get_trades(
     registry: SessionRegistry = Depends(get_session_registry),
 ):
     """
-    Get trades for this session, optionally filtered by symbol.
-    Returns trades ordered by date (oldest first).
+    Get trades for this broker account, optionally filtered by symbol.
+
+    Ownership is the stable broker account, not the transient session, so the
+    history survives session recreation. Newest executions are returned first
+    with a deterministic tie-break.
     """
     registry.require_access(session_id, current_user)
     context = registry.get_session(session_id)
@@ -217,38 +237,25 @@ def get_trades(
         raise HTTPException(status_code=404, detail="Session not found")
 
     from db.database import SessionLocal
-    from db.models import UserTrade
 
     db = SessionLocal()
     try:
-        query = db.query(UserTrade).filter(UserTrade.session_id == session_id)
-
-        if symbol:
-            symbol_clean = symbol.strip().upper()
-            query = query.filter(UserTrade.symbol == symbol_clean)
-
-        trades = query.order_by(UserTrade.trade_date.asc()).all()
-
-        trades_data = [
-            {
-                "symbol": t.symbol,
-                "trade_date": t.trade_date,
-                "side": t.side,
-                "quantity": t.quantity,
-                "price": t.price,
-                "trade_id": t.trade_id,
-                "source": t.source,
-            }
-            for t in trades
-        ]
-
-        return TradesListResponse(
-            trades=trades_data,
-            total_count=len(trades_data),
-            symbol=symbol,
+        trades_data = load_trades_for_account(
+            db,
+            user_id=context.user_record_id or current_user.user_id,
+            broker=context.broker_name,
+            broker_account_id=context.broker_user_id,
+            symbols=[symbol] if symbol else None,
+            descending=True,
         )
     finally:
         db.close()
+
+    return TradesListResponse(
+        trades=trades_data,
+        total_count=len(trades_data),
+        symbol=symbol,
+    )
 
 
 @router.post("/{session_id}/order-history/fetch", response_model=OrderHistoryStatusResponse)
@@ -260,7 +267,10 @@ def fetch_order_history(
 ):
     """
     Fetch order history from Upstox broker for the configured number of days.
-    This replaces any existing order history for the session.
+
+    The fetched executions are merged idempotently into the broker account's
+    persistent history: existing executions are deduplicated or updated, never
+    dropped. History outlives the transient session.
     """
     registry.require_access(session_id, current_user)
     context = registry.get_session(session_id)
@@ -274,63 +284,28 @@ def fetch_order_history(
         )
 
     try:
-        # Get orders from Upstox broker
-        orders = context.broker.trades(days=payload.days) or []
-        logging.info(f"Fetched {len(orders)} orders from Upstox broker (requested {payload.days} days)")
+        broker_trades = context.broker.trades(days=payload.days) or []
+        logging.info(
+            "Fetched %d trades from %s broker (requested %d days)",
+            len(broker_trades),
+            context.broker_name,
+            payload.days,
+        )
 
-        # Convert orders to trade format
-        trades = []
-        for order in orders:
-            # Parse fill_timestamp to get trade_date
-            fill_ts = order.get("fill_timestamp")
-            if isinstance(fill_ts, datetime):
-                trade_date = fill_ts.strftime("%Y-%m-%d")
-            elif isinstance(fill_ts, str):
-                try:
-                    trade_date = datetime.strptime(fill_ts[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
-                except ValueError:
-                    trade_date = None
-            else:
-                trade_date = None
-
-            trades.append({
-                "symbol": order.get("tradingsymbol", "").replace("-EQ", "").strip().upper(),
-                "isin": order.get("isin"),
-                "trade_date": trade_date,
-                "exchange": order.get("exchange", "NSE"),
-                "segment": "EQ",
-                "series": "EQ",
-                "side": "BUY" if order.get("transaction_type") == "BUY" else "SELL",
-                "quantity": order.get("quantity", 0),
-                "price": order.get("average_price", 0),
-                "trade_id": order.get("trade_id"),
-                "order_id": order.get("order_id"),
-                "order_execution_time": trade_date,
-                "source": "upstox_api",
-            })
-
-        # Store in session cache
-        context.session_cache.set_order_history(trades, source="upstox_api")
-
-        # Also store in database for persistence across page refreshes
-        _store_trades_in_db(
+        batch = map_upstox_trades(
+            broker_trades,
+            broker_account_id=context.broker_user_id,
+            source="upstox_api",
+            source_days=payload.days,
+        )
+        result = _ingest_parsed_batch(
+            context=context,
+            registry=registry,
             user_id=current_user.user_id,
-            session_id=session_id,
-            broker=context.broker_name,
-            trades=trades,
+            batch=batch,
         )
 
-        oh_status = context.session_cache.get_order_history_status()
-
-        return OrderHistoryStatusResponse(
-            available=oh_status["available"],
-            trade_count=oh_status["trade_count"],
-            symbol_count=oh_status["symbol_count"],
-            fetched_at=oh_status["fetched_at"].isoformat() if oh_status["fetched_at"] else None,
-            source=oh_status["source"],
-            date_from=oh_status.get("date_from"),
-            date_to=oh_status.get("date_to"),
-        )
+        return _build_status_response(context, result=result)
 
     except Exception as e:
         logging.error(f"Error fetching order history: {type(e).__name__}: {e}", exc_info=True)
@@ -346,8 +321,11 @@ async def upload_order_history(
 ):
     """
     Upload Zerodha tradebook CSV.
-    This replaces any existing order history for the session.
-    
+
+    Uploaded executions are merged idempotently into the broker account's
+    persistent history: existing executions are deduplicated or updated, never
+    dropped. History outlives the transient session.
+
     Expected CSV format:
     symbol,isin,trade_date,exchange,segment,series,trade_type,auction,quantity,price,trade_id,order_id,order_execution_time
     """
@@ -372,134 +350,34 @@ async def upload_order_history(
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid file encoding")
 
-    trades = []
-    reader = csv.DictReader(io.StringIO(decoded_content))
-
-    logging.info(f"[CSV_UPLOAD] Raw CSV headers: {reader.fieldnames}")
-
-    required_fields = ["symbol", "trade_date", "trade_type", "quantity", "price"]
-    for field in required_fields:
-        if field not in reader.fieldnames:
-            avail = reader.fieldnames
-            logging.warning(f"[CSV_UPLOAD] Missing column: {field}. Available: {avail}")
-            raise HTTPException(
-                status_code=400,
-                detail=f"Missing required column: {field}",
-            )
-
-    row_num = 1
-    errors = []
-    skipped_no_trade_type = 0
-    skipped_symbols = set()
-
-    for row in reader:
-        row_num += 1
-        try:
-            symbol = row.get("symbol", "").strip().upper()
-            if not symbol:
-                continue
-
-            trade_type = row.get("trade_type", "").strip().upper()
-            if trade_type not in ("BUY", "SELL"):
-                skipped_no_trade_type += 1
-                skipped_symbols.add(symbol)
-                if skipped_no_trade_type <= 3:
-                    raw = row.get("trade_type", "")
-                    logging.warning(
-                        f"[CSV_UPLOAD] Row {row_num}: skipped "
-                        f"trade_type='{raw}' (normalized='{trade_type}') "
-                        f"symbol={symbol}"
-                    )
-                continue
-
-            trade_date = _normalize_trade_date(row.get("trade_date", "").strip())
-
-            try:
-                quantity = int(float(row.get("quantity", 0)))
-            except (ValueError, TypeError):
-                errors.append(f"Row {row_num}: Invalid quantity")
-                skipped_symbols.add(symbol)
-                continue
-
-            try:
-                price = float(row.get("price", 0))
-            except (ValueError, TypeError):
-                errors.append(f"Row {row_num}: Invalid price")
-                skipped_symbols.add(symbol)
-                continue
-
-            trade = {
-                "symbol": symbol,
-                "isin": row.get("isin", "").strip() or None,
-                "trade_date": trade_date,
-                "exchange": row.get("exchange", "NSE").strip(),
-                "segment": row.get("segment", "EQ").strip(),
-                "series": row.get("series", "EQ").strip(),
-                "side": trade_type,
-                "quantity": quantity,
-                "price": price,
-                "trade_id": row.get("trade_id", "").strip() or None,
-                "order_id": row.get("order_id", "").strip() or None,
-                "order_execution_time": row.get("order_execution_time", "").strip() or None,
-                "source": "zerodha_csv",
-            }
-
-            validation_err = _validate_trade(trade, row_num)
-            if validation_err:
-                errors.append(f"Row {row_num}: {validation_err}")
-                skipped_symbols.add(symbol)
-                continue
-
-            trades.append(trade)
-        except Exception as e:
-            errors.append(f"Row {row_num}: {str(e)}")
-
-    if skipped_no_trade_type > 0:
-        logging.warning(
-            f"[CSV_UPLOAD] {skipped_no_trade_type} rows skipped "
-            f"due to invalid trade_type"
-        )
-
-    if not trades:
-        logging.error(f"[CSV_UPLOAD] No valid trades parsed. Errors: {errors[:10]}")
+    batch = parse_zerodha_tradebook_csv(
+        decoded_content,
+        broker_account_id=context.broker_user_id,
+    )
+    logging.info(
+        "[CSV_UPLOAD] Parsed %d candidate rows, %d errors",
+        len(batch.records),
+        len(batch.errors),
+    )
+    if batch.missing_columns:
         raise HTTPException(
             status_code=400,
-            detail=f"No valid trades found. Errors: {errors[:5]}",
+            detail=f"Missing required column: {batch.missing_columns[0]}",
+        )
+    if not batch.records:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No valid trades found. Errors: {batch.errors[:5]}",
         )
 
-    logging.info(
-        f"[CSV_UPLOAD] Parsed {len(trades)} trades: "
-        f"symbols={[t['symbol'] for t in trades]}, "
-        f"sides={[t['side'] for t in trades]}, "
-        f"dates={[t['trade_date'] for t in trades]}"
-    )
-
-    # Store in session cache
-    context.session_cache.set_order_history(trades, source="zerodha_csv")
-
-    # Store in database for persistence
-    stored = _store_trades_in_db(
+    result = _ingest_parsed_batch(
+        context=context,
+        registry=registry,
         user_id=current_user.user_id,
-        session_id=session_id,
-        broker=context.broker_name,
-        trades=trades,
-    )
-    logging.info(
-        f"[CSV_UPLOAD] Stored {stored} trades in DB: "
-        f"user_id={current_user.user_id}, broker={context.broker_name}, session_id={session_id}"
+        batch=batch,
     )
 
-    oh_status = context.session_cache.get_order_history_status()
-
-    return OrderHistoryStatusResponse(
-        available=oh_status["available"],
-        trade_count=oh_status["trade_count"],
-        symbol_count=oh_status["symbol_count"],
-        fetched_at=oh_status["fetched_at"].isoformat() if oh_status["fetched_at"] else None,
-        source=oh_status["source"],
-        date_from=oh_status.get("date_from"),
-        date_to=oh_status.get("date_to"),
-    )
+    return _build_status_response(context, result=result)
 
 
 @router.delete("/{session_id}/order-history")
@@ -508,280 +386,147 @@ def clear_order_history(
     current_user: UserContext = Depends(get_current_user),
     registry: SessionRegistry = Depends(get_session_registry),
 ):
-    """Clear order history for this session."""
+    """Clear the cached order history for this session.
+
+    Persisted broker-account executions are intentionally retained; Phase 2
+    preserves all valid historical trades and only reconciliation/read paths
+    may inspect them.
+    """
     registry.require_access(session_id, current_user)
     context = registry.get_session(session_id)
     if not context:
         raise HTTPException(status_code=404, detail="Session not found")
 
-    # Clear from session cache
     context.session_cache.clear_order_history()
-
-    # Clear from database
-    _clear_trades_from_db(session_id=session_id)
-
-    return {"message": "Order history cleared"}
+    return {
+        "message": "Order history cleared from this session. Persisted trade history was retained."
+    }
 
 
-DATE_FORMATS = [
-    "%Y-%m-%d",
-    "%d-%m-%Y",
-    "%d/%m/%Y",
-    "%m/%d/%Y",
-    "%Y-%m-%dT%H:%M:%S",
-    "%d-%m-%YT%H:%M:%S",
-]
-
-
-def _normalize_trade_date(raw: str) -> str:
-    """Parse a trade date string into YYYY-MM-DD format, or return as-is if unparseable."""
-    raw_stripped = raw.strip()
-    if not raw_stripped:
-        return raw
-    for fmt in DATE_FORMATS:
-        try:
-            return datetime.strptime(raw_stripped, fmt).strftime("%Y-%m-%d")
-        except ValueError:
-            continue
-    return raw
-
-
-def _validate_trade(trade: dict, row_num: int) -> Optional[str]:
-    """Validate a parsed trade dict. Returns error message or None if valid."""
-    errors = []
-
-    sym = trade.get("symbol", "")
-    clean = sym.replace("#", "").replace("-", "").upper()
-    if not clean or not clean.isalnum():
-        errors.append(f"Invalid symbol: '{sym}'")
-
-    td = trade.get("trade_date", "")
-    try:
-        parsed = datetime.strptime(td, "%Y-%m-%d").date()
-        if parsed > date.today():
-            errors.append(f"Trade date in future: {td}")
-        elif parsed < date(2000, 1, 1):
-            errors.append(f"Trade date too old: {td}")
-    except (ValueError, TypeError):
-        errors.append(f"Unparseable trade_date: '{td}'")
-
-    qty = trade.get("quantity", 0)
-    if qty <= 0:
-        errors.append(f"Quantity must be > 0, got {qty}")
-
-    price = trade.get("price", 0)
-    if price < 0:
-        errors.append(f"Price must be >= 0, got {price}")
-
-    side = trade.get("side", "")
-    if side not in ("BUY", "SELL"):
-        errors.append(f"Invalid side: '{side}'")
-
-    return "; ".join(errors) if errors else None
-
-
-def _store_trades_in_db(
+def _ingest_parsed_batch(
+    *,
+    context,
+    registry: SessionRegistry,
     user_id: int,
-    session_id: str,
-    broker: str,
-    trades: List[Dict],
-) -> int:
-    """Store trades in database, replacing existing session trades."""
+    batch,
+) -> Dict[str, Any]:
+    """Persist a parsed batch and refresh every affected session cache."""
+    service = TradeHistoryIngestionService()
+    result = service.ingest(
+        user_id=user_id,
+        broker=context.broker_name,
+        broker_account_id=context.broker_user_id,
+        trades=batch.records,
+        source=batch.source,
+        session_id=context.session_id,
+        skipped_symbols=batch.skipped_symbols,
+        parser_errors=batch.errors,
+    )
+    _update_trade_sync_metadata(
+        user_id=user_id,
+        broker=context.broker_name,
+        broker_account_id=context.broker_user_id,
+    )
+    _refresh_trade_history_caches(
+        context=context,
+        registry=registry,
+        user_id=user_id,
+    )
+    return result
+
+
+def _update_trade_sync_metadata(
+    *, user_id: int, broker: str, broker_account_id: Optional[str]
+) -> None:
     from datetime import datetime
 
-    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-
     from db.database import SessionLocal
-    from db.models import TradeSyncMetadata, UserTrade
+    from db.models import TradeSyncMetadata
 
     db = SessionLocal()
     try:
-        stored_count = 0
-        capture_source = trades[0].get("source", "unknown") if trades else "unknown"
-        captured_at = datetime.now()
-
-        for i, trade in enumerate(trades):
-            trade_id = trade.get("trade_id")
-
-            trade_data = {
-                "user_id": user_id,
-                "session_id": session_id,
-                "broker": broker,
-                "symbol": trade.get("symbol", ""),
-                "isin": trade.get("isin"),
-                "trade_date": trade.get("trade_date", ""),
-                "exchange": trade.get("exchange", ""),
-                "segment": trade.get("segment", ""),
-                "series": trade.get("series", ""),
-                "side": trade.get("side", ""),
-                "quantity": trade.get("quantity", 0),
-                "price": trade.get("price", 0),
-                "trade_id": trade_id,
-                "order_id": trade.get("order_id"),
-                "order_execution_time": trade.get("order_execution_time"),
-                "source": trade.get("source", "upload"),
-                "captured_at": captured_at,
-                "capture_source": capture_source,
-            }
-
-            # Use upsert pattern: INSERT ... ON CONFLICT DO UPDATE
-            stmt = sqlite_insert(UserTrade).values(**trade_data)
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["user_id", "broker", "trade_id"],
-                set_={
-                    "session_id": session_id,
-                    "symbol": trade.get("symbol", ""),
-                    "isin": trade.get("isin"),
-                    "trade_date": trade.get("trade_date", ""),
-                    "exchange": trade.get("exchange", ""),
-                    "segment": trade.get("segment", ""),
-                    "series": trade.get("series", ""),
-                    "side": trade.get("side", ""),
-                    "quantity": trade.get("quantity", 0),
-                    "price": trade.get("price", 0),
-                    "order_id": trade.get("order_id"),
-                    "order_execution_time": trade.get("order_execution_time"),
-                    "source": trade.get("source", "upload"),
-                    "captured_at": captured_at,
-                    "capture_source": capture_source,
-                },
-            )
-            db.execute(stmt)
-            stored_count += 1
-
-        db.commit()
-
-        # Update sync metadata
+        trades = load_trades_for_account(
+            db,
+            user_id=user_id,
+            broker=broker,
+            broker_account_id=broker_account_id,
+        )
         sync_meta = db.query(TradeSyncMetadata).filter(
             TradeSyncMetadata.user_id == user_id,
             TradeSyncMetadata.broker == broker,
         ).first()
-
-        if sync_meta:
-            sync_meta.last_capture_date = datetime.now().date()
-            sync_meta.last_capture_trade_count = stored_count
-            sync_meta.last_updated_at = captured_at
-        else:
-            sync_meta = TradeSyncMetadata(
-                user_id=user_id,
-                broker=broker,
-                last_capture_date=datetime.now().date(),
-                last_capture_trade_count=stored_count,
-                last_updated_at=captured_at,
-            )
+        if sync_meta is None:
+            sync_meta = TradeSyncMetadata(user_id=user_id, broker=broker)
             db.add(sync_meta)
-
+        sync_meta.last_capture_date = datetime.now().date()
+        sync_meta.last_capture_trade_count = len(trades)
+        sync_meta.last_updated_at = datetime.now()
         db.commit()
-
-        return stored_count
-    except Exception as e:
-        db.rollback()
-        logging.error(f"Failed to store trades in DB: {type(e).__name__}: {e}")
-        for i, trade in enumerate(trades[:3]):
-            logging.error(f"Trade {i}: trade_id={trade.get('trade_id')}, symbol={trade.get('symbol')}")
-        raise e
     finally:
         db.close()
 
 
-def _load_trades_from_db(session_id: str) -> List[Dict]:
-    """Load trades from database for a session."""
+def _refresh_trade_history_caches(
+    *, context, registry: SessionRegistry, user_id: int
+) -> None:
+    """Make newly ingested executions visible without a restart."""
     from db.database import SessionLocal
-    from db.models import UserTrade
 
     db = SessionLocal()
     try:
-        trades = db.query(UserTrade).filter(
-            UserTrade.session_id == session_id
-        ).all()
+        trades = load_trades_for_account(
+            db,
+            user_id=user_id,
+            broker=context.broker_name,
+            broker_account_id=context.broker_user_id,
+        )
+    finally:
+        db.close()
 
-        return [
+    source = trades[0].get("source") if trades else None
+    context.session_cache.set_order_history(trades, source=source or "persisted")
+
+    refresh = getattr(registry, "refresh_trade_history_for_account", None)
+    if refresh is not None:
+        refresh(
+            user_id=user_id,
+            broker=context.broker_name,
+            broker_account_id=context.broker_user_id,
+            skip_session_id=context.session_id,
+        )
+
+
+def _build_status_response(context, result: Optional[Dict[str, Any]] = None):
+    oh_status = context.session_cache.get_order_history_status()
+    payload: Dict[str, Any] = {
+        "available": oh_status["available"],
+        "trade_count": oh_status["trade_count"],
+        "symbol_count": oh_status["symbol_count"],
+        "fetched_at": (
+            oh_status["fetched_at"].isoformat() if oh_status["fetched_at"] else None
+        ),
+        "source": oh_status["source"],
+        "date_from": oh_status.get("date_from"),
+        "date_to": oh_status.get("date_to"),
+    }
+    if result:
+        payload.update(
             {
-                "symbol": t.symbol,
-                "isin": t.isin,
-                "trade_date": t.trade_date,
-                "exchange": t.exchange,
-                "segment": t.segment,
-                "series": t.series,
-                "side": t.side,
-                "quantity": t.quantity,
-                "price": t.price,
-                "trade_id": t.trade_id,
-                "order_id": t.order_id,
-                "order_execution_time": t.order_execution_time,
-                "source": t.source,
+                "broker_account": result.get("broker_account"),
+                "imported_at": result.get("imported_at"),
+                "records_received": result.get("records_received"),
+                "records_valid": result.get("records_valid"),
+                "records_inserted": result.get("records_inserted"),
+                "records_updated": result.get("records_updated"),
+                "records_duplicate": result.get("records_duplicate"),
+                "records_rejected": result.get("records_rejected"),
+                "records_ambiguous": result.get("records_ambiguous"),
+                "skipped_symbols": result.get("skipped_symbols") or [],
+                "errors": result.get("errors") or [],
+                "warnings": result.get("warnings") or [],
             }
-            for t in trades
-        ]
-    finally:
-        db.close()
-
-
-def _load_trades_by_user(user_id: int, broker: str) -> List[Dict]:
-    """Load trades from database for a user+broker combination (premium persistence)."""
-    from db.database import SessionLocal
-    from db.models import UserTrade
-
-    db = SessionLocal()
-    try:
-        trades = db.query(UserTrade).filter(
-            UserTrade.user_id == user_id,
-            UserTrade.broker == broker,
-        ).all()
-
-        return [
-            {
-                "symbol": t.symbol,
-                "isin": t.isin,
-                "trade_date": t.trade_date,
-                "exchange": t.exchange,
-                "segment": t.segment,
-                "series": t.series,
-                "side": t.side,
-                "quantity": t.quantity,
-                "price": t.price,
-                "trade_id": t.trade_id,
-                "order_id": t.order_id,
-                "order_execution_time": t.order_execution_time,
-                "source": t.source,
-            }
-            for t in trades
-        ]
-    finally:
-        db.close()
-
-
-def _update_trades_session_id(user_id: int, broker: str, new_session_id: str) -> int:
-    """Update session_id on all trades for a user+broker to a new session."""
-    from db.database import SessionLocal
-    from db.models import UserTrade
-
-    db = SessionLocal()
-    try:
-        count = db.query(UserTrade).filter(
-            UserTrade.user_id == user_id,
-            UserTrade.broker == broker,
-        ).update({"session_id": new_session_id})
-        db.commit()
-        return count
-    finally:
-        db.close()
-
-
-def _clear_trades_from_db(session_id: str) -> int:
-    """Clear trades from database for a session."""
-    from db.database import SessionLocal
-    from db.models import UserTrade
-
-    db = SessionLocal()
-    try:
-        count = db.query(UserTrade).filter(
-            UserTrade.session_id == session_id
-        ).delete()
-        db.commit()
-        return count
-    finally:
-        db.close()
+        )
+    return OrderHistoryStatusResponse(**payload)
 
 
 @router.post("/{session_id}/wroi-trend")
@@ -983,11 +728,25 @@ def compute_wroi_trend(
 
 def load_session_order_history(context) -> None:
     """
-    Load order history from database into session cache.
-    Called when session is accessed to restore persisted order history.
+    Load broker-account trade history from the database into a session cache.
+
+    Called when a session is accessed to restore persisted order history. The
+    lookup is scoped to the stable broker account, never rewritten onto the new
+    session id.
     """
-    trades = _load_trades_from_db(context.session_id)
+    from db.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        trades = load_trades_for_account(
+            db,
+            user_id=context.user_record_id,
+            broker=context.broker_name,
+            broker_account_id=context.broker_user_id,
+        )
+    finally:
+        db.close()
+
     if trades:
-        # Determine source from first trade
-        source = trades[0].get("source", "unknown") if trades else None
+        source = trades[0].get("source", "unknown")
         context.session_cache.set_order_history(trades, source=source)

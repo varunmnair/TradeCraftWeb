@@ -97,7 +97,7 @@ All backend settings are read from `.env` (or the process environment) by `api/c
 | Variable | Notes |
 | --- | --- |
 | `APP_MODE` | `dev` (default) or `prod`. Legacy `DEV_MODE` / `HOSTED_MODE` still override it. |
-| `DATABASE_URL` | Defaults to `sqlite:///./data/tradecraftx.db`; required in prod. |
+| `DATABASE_URL` | Single database selector. Defaults to `sqlite:///./data/tradecraftx.db`; required in prod. MySQL URLs use PyMySQL (`mysql://` is normalized to `mysql+pymysql://...?charset=utf8mb4`). Schema is initialized with `alembic upgrade head`. |
 | `KITE_API_KEY`, `KITE_API_SECRET`, `KITE_REDIRECT_URI` | Zerodha credentials and redirect URI. |
 | `UPSTOX_API_KEY`, `UPSTOX_API_SECRET`, `UPSTOX_REDIRECT_URI` | Upstox credentials and redirect URI. |
 | `UPSTOX_ANALYTICS_TOKEN` | Long-lived read-only token for CMP/OHLCV; create an Analytics app in the Upstox developer portal. |
@@ -105,7 +105,7 @@ All backend settings are read from `.env` (or the process environment) by `api/c
 | `ALLOW_INSECURE_TOKENS` | Dev only; allows prod-like startup without encryption key. Keep `0` in production. |
 | `COOKIE_SECURE`, `COOKIE_SAMESITE` | Refresh-cookie settings; `COOKIE_SECURE` defaults to true in prod. |
 | `BOOTSTRAP_ADMIN_EMAIL` | Promotes an existing registered user to admin at startup. |
-| `GEMINI_API_KEY`, `GROQ_API_KEY` | Optional AI provider keys. |
+| `BOOTSTRAP_ADMIN_PASSWORD` | Required only when bootstrap must create a new admin account. |
 | `CORS_ALLOWED_ORIGINS` | Comma-separated origins. Dev defaults to localhost:5173/3000 (and 127.0.0.1 variants); set explicitly in prod. |
 
 > `APP_MODE=prod` validates required config **at import time**. Setting it in `.env` will also break local test and script runs unless `JWT_SECRET`, `TOKEN_ENCRYPTION_KEY` (or `ALLOW_INSECURE_TOKENS=1`), and `DATABASE_URL` are present.

@@ -1041,6 +1041,7 @@ class TradebookUploadResponse(BaseModel):
 async def zerodha_tradebook_upload(
     file: UploadFile = File(...),
     current_user: UserContext = Depends(get_current_user),
+    broker_service: BrokerConnectionService = Depends(get_broker_connection_service),
 ):
     """Upload Zerodha tradebook CSV."""
     from api.dependencies import get_trades_service
@@ -1053,8 +1054,25 @@ async def zerodha_tradebook_upload(
     content = await file.read()
     text_content = content.decode("utf-8")
 
+    # Account identity is stable via BrokerConnection.broker_user_id. Only
+    # scope automatically when exactly one Zerodha account is connected.
+    connections = [
+        connection
+        for connection in broker_service.list_connections(
+            user_id=current_user.user_id
+        )
+        if connection.broker_name == "zerodha" and connection.broker_user_id
+    ]
+    broker_account_id = (
+        connections[0].broker_user_id if len(connections) == 1 else None
+    )
+
     trades_service = get_trades_service()
-    result = trades_service.upload_zerodha_tradebook(current_user.user_id, text_content)
+    result = trades_service.upload_zerodha_tradebook(
+        current_user.user_id,
+        text_content,
+        broker_account_id=broker_account_id,
+    )
 
     return TradebookUploadResponse(**result)
 

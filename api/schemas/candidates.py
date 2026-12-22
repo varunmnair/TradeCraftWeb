@@ -69,6 +69,10 @@ class CandidateGenerateResponse(BaseModel):
 
 class CandidatePlaceRequest(BaseModel):
     symbols: list[str] = Field(default_factory=list, description="Symbols to place orders for")
+    candidate_keys: list[str] = Field(
+        default_factory=list,
+        description="Specific candidate identities (SYMBOL::STRATEGY::LEVEL_OR_LEG) to place",
+    )
     apply_risk_management: bool = False
     idempotency_key: str | None = Field(
         default=None,

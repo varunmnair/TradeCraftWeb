@@ -6,11 +6,10 @@ import csv
 import io
 import json
 import logging
-from datetime import datetime
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from db.database import SessionLocal
-from db.models import SessionHolding, UserTrade, EntryStrategy, EntryLevel
+from db.models import EntryLevel, EntryStrategy, SessionHolding
 
 if TYPE_CHECKING:
     from core.runtime.session_registry import SessionContext
@@ -174,79 +173,59 @@ class SessionDataManager:
     # ==================== Order History ====================
 
     def load_order_history(self) -> List[Dict[str, Any]]:
-        """Load order history from DB."""
-        if not self.session_id:
+        """Load broker-account order history from DB."""
+        if not self.user_id:
             return []
-        
+
+        from core.services.trade_history_ingestion import load_trades_for_account
+
         db = SessionLocal()
         try:
-            trades = db.query(UserTrade).filter(
-                UserTrade.session_id == self.session_id
-            ).all()
-            
-            result = [
-                {
-                    "symbol": t.symbol,
-                    "isin": t.isin,
-                    "trade_date": t.trade_date,
-                    "exchange": t.exchange,
-                    "segment": t.segment,
-                    "series": t.series,
-                    "side": t.side,
-                    "quantity": t.quantity,
-                    "price": t.price,
-                    "trade_id": t.trade_id,
-                    "order_id": t.order_id,
-                    "order_execution_time": t.order_execution_time,
-                    "source": t.source,
-                }
-                for t in trades
-            ]
-            
+            result = load_trades_for_account(
+                db,
+                user_id=self.user_id,
+                broker=self.broker_name,
+                broker_account_id=self.broker_user_id,
+                descending=False,
+            )
+
             if result:
                 source = result[0].get("source", "unknown")
                 cache = self.get_session_cache()
                 if cache:
                     cache.set_order_history(result, source=source)
-            
+
             return result
         finally:
             db.close()
 
     def store_order_history(self, trades: List[Dict[str, Any]], source: str) -> int:
-        """Store order history to DB (upsert)."""
-        if not self.session_id or not self.user_id:
+        """Persist order history through the common account-scoped ingestion path."""
+        if not self.user_id or not self.broker_name:
             return 0
-        
+
+        from core.services.trade_history_ingestion import persist_trades
+
         db = SessionLocal()
         try:
-            db.query(UserTrade).filter(
-                UserTrade.session_id == self.session_id
-            ).delete()
-            
-            for trade in trades:
-                db.add(UserTrade(
-                    user_id=self.user_id,
-                    session_id=self.session_id,
-                    broker=self.broker_name,
-                    symbol=trade.get("symbol", ""),
-                    isin=trade.get("isin"),
-                    trade_date=trade.get("trade_date", ""),
-                    exchange=trade.get("exchange", ""),
-                    segment=trade.get("segment", ""),
-                    series=trade.get("series", ""),
-                    side=trade.get("side", ""),
-                    quantity=trade.get("quantity", 0),
-                    price=trade.get("price", 0),
-                    trade_id=trade.get("trade_id"),
-                    order_id=trade.get("order_id"),
-                    order_execution_time=trade.get("order_execution_time"),
-                    source=source,
-                ))
-            
+            result = persist_trades(
+                db,
+                user_id=self.user_id,
+                broker=self.broker_name,
+                broker_account_id=self.broker_user_id,
+                trades=trades,
+                source=source,
+                session_id=self.session_id,
+            )
             db.commit()
-            logger.info(f"Stored {len(trades)} trades for session {self.session_id}")
-            return len(trades)
+            logger.info(
+                "Stored %d trades for account %s (inserted=%d, duplicate=%d)",
+                result["records_valid"],
+                self.broker_user_id,
+                result["records_inserted"],
+                result["records_duplicate"],
+            )
+            return result["records_valid"]
         except Exception as e:
             db.rollback()
             logger.error(f"Failed to store order history: {e}")
@@ -258,115 +237,52 @@ class SessionDataManager:
         """Fetch order history from broker. Returns (trades, source)."""
         if not self.has_broker():
             return [], "none"
-        
+
+        from core.services.trade_history_parsers import (
+            map_upstox_trades,
+            map_zerodha_trades,
+            parse_zerodha_tradebook_csv,
+        )
+
         broker = self.get_broker()
         if self.broker_name == "upstox":
-            orders = broker.trades() or []
-            trades = []
-            for order in orders:
-                fill_ts = order.get("fill_timestamp")
-                if isinstance(fill_ts, datetime):
-                    trade_date = fill_ts.strftime("%Y-%m-%d")
-                elif isinstance(fill_ts, str):
-                    try:
-                        trade_date = datetime.strptime(fill_ts[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
-                    except ValueError:
-                        trade_date = None
-                else:
-                    trade_date = None
-                
-                trades.append({
-                    "symbol": order.get("tradingsymbol", "").replace("-EQ", "").strip().upper(),
-                    "isin": order.get("isin"),
-                    "trade_date": trade_date,
-                    "exchange": order.get("exchange", "NSE"),
-                    "segment": "EQ",
-                    "series": "EQ",
-                    "side": "BUY" if order.get("transaction_type") == "BUY" else "SELL",
-                    "quantity": order.get("quantity", 0),
-                    "price": order.get("average_price", 0),
-                    "trade_id": order.get("trade_id"),
-                    "order_id": order.get("order_id"),
-                    "order_execution_time": trade_date,
-                    "source": "upstox_api",
-                })
-            return trades, "upstox_api"
-        
+            batch = map_upstox_trades(
+                broker.trades() or [],
+                broker_account_id=self.broker_user_id,
+                source="upstox_api",
+            )
+            return batch.records, "upstox_api"
+
         elif self.broker_name == "zerodha":
-            orders = broker.trades() or []
-            trades = []
-            for order in orders:
-                trades.append({
-                    "symbol": order.get("symbol", "").upper(),
-                    "isin": order.get("isin"),
-                    "trade_date": order.get("trade_date", ""),
-                    "exchange": order.get("exchange", "NSE"),
-                    "segment": order.get("segment", "EQ"),
-                    "series": order.get("series", "EQ"),
-                    "side": order.get("side", "").upper(),
-                    "quantity": order.get("quantity", 0),
-                    "price": order.get("price", 0),
-                    "trade_id": order.get("trade_id"),
-                    "order_id": order.get("order_id"),
-                    "order_execution_time": order.get("order_execution_time"),
-                    "source": "zerodha_api",
-                })
-            return trades, "zerodha_api"
-        
+            raw = None
+            if hasattr(broker, "trades"):
+                raw = broker.trades()
+            if isinstance(raw, str):
+                batch = parse_zerodha_tradebook_csv(
+                    raw,
+                    broker_account_id=self.broker_user_id,
+                    source="zerodha_api",
+                )
+            elif raw:
+                batch = map_zerodha_trades(
+                    raw,
+                    broker_account_id=self.broker_user_id,
+                    source="zerodha_api",
+                )
+            else:
+                return [], "none"
+            return batch.records, "zerodha_api"
+
         return [], "none"
 
     def store_order_history_differential(self, trades: List[Dict[str, Any]], source: str) -> int:
-        """Store only new order history entries (no delete). For premium users."""
-        if not self.session_id or not self.user_id:
-            return 0
+        """Store new order history entries. Differential mode is now idempotent.
 
-        db = SessionLocal()
-        try:
-            existing_ids = set(
-                row[0] for row in db.query(UserTrade.trade_id)
-                .filter(UserTrade.session_id == self.session_id)
-                .all()
-                if row[0]
-            )
-
-            inserted = 0
-            for trade in trades:
-                trade_id = trade.get("trade_id")
-                if not trade_id:
-                    continue
-                if trade_id in existing_ids:
-                    continue
-
-                db.add(UserTrade(
-                    user_id=self.user_id,
-                    session_id=self.session_id,
-                    broker=self.broker_name,
-                    symbol=trade.get("symbol", ""),
-                    isin=trade.get("isin"),
-                    trade_date=trade.get("trade_date", ""),
-                    exchange=trade.get("exchange", ""),
-                    segment=trade.get("segment", ""),
-                    series=trade.get("series", ""),
-                    side=trade.get("side", ""),
-                    quantity=trade.get("quantity", 0),
-                    price=trade.get("price", 0),
-                    trade_id=trade_id,
-                    order_id=trade.get("order_id"),
-                    order_execution_time=trade.get("order_execution_time"),
-                    source=source,
-                ))
-                existing_ids.add(trade_id)
-                inserted += 1
-
-            db.commit()
-            logger.info(f"Inserted {inserted} new trades for session {self.session_id}")
-            return inserted
-        except Exception as e:
-            db.rollback()
-            logger.error(f"Failed to store order history differential: {e}")
-            raise
-        finally:
-            db.close()
+        Kept for backwards compatibility; the common ingestion service already
+        deduplicates at execution level, so a differential insert and a full
+        upsert are the same operation.
+        """
+        return self.store_order_history(trades, source)
 
     def refresh_order_history(self, differential: bool = False) -> tuple[List[Dict[str, Any]], str]:
         """Fetch from broker and store in DB. Returns (trades, source)."""
@@ -376,26 +292,27 @@ class SessionDataManager:
                 self.store_order_history_differential(trades, source)
             else:
                 self.store_order_history(trades, source)
-            cache = self.get_session_cache()
-            if cache:
-                cache.set_order_history(trades, source=source)
+            # Reload the full account history so partial fetch windows never
+            # hide executions already stored for the same broker account.
+            self.load_order_history()
         return trades, source
 
     def purge_order_history(self) -> int:
-        """Delete order history from DB for this session."""
-        if not self.session_id:
-            return 0
-        
-        db = SessionLocal()
-        try:
-            count = db.query(UserTrade).filter(
-                UserTrade.session_id == self.session_id
-            ).delete()
-            db.commit()
-            logger.info(f"Purged {count} trades for session {self.session_id}")
-            return count
-        finally:
-            db.close()
+        """Retain persisted trade history.
+
+        Trade history is owned by the stable broker account and must survive
+        session eviction. Only the in-memory cache is cleared here; no
+        historical execution is deleted.
+        """
+        cache = self.get_session_cache()
+        if cache:
+            cache.clear_order_history()
+        logger.info(
+            "Order history purge skipped for session %s: persisted broker-account "
+            "trade history is retained",
+            self.session_id,
+        )
+        return 0
 
     # ==================== Entry Strategies ====================
 

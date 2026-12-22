@@ -32,6 +32,7 @@ import { useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import { Switch, FormControlLabel } from '@mui/material';
 import UiConfigTab from '../components/admin/UiConfigTab';
+import { BUILD_COMMIT, BUILD_TIME } from '../buildInfo';
 
 interface SymbolCatalogStatus {
   total_symbols: number;
@@ -685,6 +686,12 @@ export default function AdminPage() {
           </Button>
         </DialogActions>
       </Dialog>
+
+      <Box sx={{ mt: 4, pt: 2, borderTop: 1, borderColor: 'divider' }}>
+        <Typography variant="caption" color="text.secondary">
+          Build {BUILD_COMMIT}{BUILD_TIME ? ` (${BUILD_TIME})` : ''}
+        </Typography>
+      </Box>
 
       {/* Failures Modal */}
       <Modal

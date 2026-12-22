@@ -81,9 +81,5 @@ services:
       - key: BOOTSTRAP_ADMIN_EMAIL
         sync: false
 
-      # Optional AI integrations
-      - key: GEMINI_API_KEY
-        sync: false
-
-      - key: GROQ_API_KEY
+      - key: BOOTSTRAP_ADMIN_PASSWORD
         sync: false

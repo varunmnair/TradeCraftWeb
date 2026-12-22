@@ -30,7 +30,6 @@ import { BulkRevisionModal } from '../components/BulkRevisionModal';
 import { InlineEditCell } from '../components/InlineEditCell';
 import { MobileEntryStrategyCard } from '../components/entry-strategies/MobileEntryStrategyCard';
 import { MobileStrategyEditDialog } from '../components/entry-strategies/MobileStrategyEditDialog';
-import { MobileVersionHistory } from '../components/entry-strategies/MobileVersionHistory';
 import { formatAllocation, formatCurrency, formatDate, formatPrice, parseNumericInput } from '../components/entry-strategies/strategyDisplay';
 import { ResponsiveDialog } from '../components/ResponsiveDialog';
 import { ResponsivePageHeader } from '../components/ResponsivePageHeader';
@@ -80,11 +79,6 @@ export default function EntryStrategiesPage() {
   const [editingStrategy, setEditingStrategy] = useState<EntryStrategySummary | null>(null);
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState('');
-  const [historyDialogOpen, setHistoryDialogOpen] = useState(false);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyError, setHistoryError] = useState('');
-  const [historyVersions, setHistoryVersions] = useState<any[]>([]);
-  const [historySymbol, setHistorySymbol] = useState('');
   const [cmpData, setCmpData] = useState<Record<string, number>>({});
   const [cellStatus, setCellStatus] = useState<Record<string, CellStatus>>({});
   const [cellErrors, setCellErrors] = useState<Record<string, string>>({});
@@ -312,15 +306,6 @@ export default function EntryStrategiesPage() {
     } catch (err) { setEditError(err instanceof Error ? err.message : 'Failed to save'); }
     finally { setEditSaving(false); }
   };
-
-  const handleViewHistory = async (symbol: string) => {
-    setHistorySymbol(symbol); setHistoryDialogOpen(true); setHistoryLoading(true); setHistoryError(''); setHistoryVersions([]);
-    try { const res = await api.getVersionHistory(symbol); setHistoryVersions(res.versions || []); }
-    catch (err) { setHistoryError(err instanceof Error ? err.message : 'Failed to load version history'); }
-    finally { setHistoryLoading(false); }
-  };
-  const handleCloseHistory = () => { if (historyLoading) return; setHistoryDialogOpen(false); setHistoryError(''); setHistoryVersions([]); setHistorySymbol(''); };
-  const handleOpenFullDetailFromHistory = (symbol: string) => { if (!symbol) return; setHistoryDialogOpen(false); navigate(`/entry-strategies/${encodeURIComponent(symbol)}`); };
 
   // Phase 4 handlers
   const handleOpenSettings = async () => {
@@ -561,7 +546,6 @@ export default function EntryStrategiesPage() {
           detailFields={tableConfig.mobileDetailFields}
           onEdit={handleOpenEdit}
           onOpenDetail={(symbol) => navigate(`/entry-strategies/${encodeURIComponent(symbol)}`)}
-          onViewHistory={(s) => void handleViewHistory(s.symbol)}
         />
       ))}
       <TablePagination component="div" count={sortedRows.length} page={page} onPageChange={(_, p) => setPage(p)} rowsPerPage={pageSize} onRowsPerPageChange={(e) => { setPageSize(parseInt(e.target.value, 10)); setPage(0); }} rowsPerPageOptions={tableConfig.allowedPageSizes} />
@@ -839,13 +823,6 @@ export default function EntryStrategiesPage() {
       </ResponsiveDialog>
 
       <MobileStrategyEditDialog open={editingStrategy !== null} strategy={editingStrategy} saving={editSaving} errorMessage={editError} onClose={handleCloseEdit} onSave={async (values) => { if (editingStrategy) await handleMobileSave(editingStrategy.symbol, values as any); }} />
-      <ResponsiveDialog open={historyDialogOpen} onClose={handleCloseHistory} maxWidth="sm" fullWidth>
-        <DialogTitle>Version History - {historySymbol}</DialogTitle>
-        <DialogContent dividers>
-          <MobileVersionHistory versions={historyVersions} currentAllocation={strategies.find((s) => s.symbol === historySymbol)?.allocated ?? null} loading={historyLoading} error={historyError} onOpenFullDetail={() => handleOpenFullDetailFromHistory(historySymbol)} />
-        </DialogContent>
-        <DialogActions><Button onClick={handleCloseHistory}>Close</Button></DialogActions>
-      </ResponsiveDialog>
     </TradePageLayout>
   );
 }

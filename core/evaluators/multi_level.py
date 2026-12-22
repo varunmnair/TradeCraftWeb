@@ -259,17 +259,17 @@ class MultiLevelCandidateEvaluator(BaseCandidateEvaluator):
                 )
                 continue
 
-            # Tranche logic: determine next undeployed tranche using threshold
-            num_entries = len(valid_entries)
-            per_level_alloc = allocated / num_entries
+            # Tranche logic: always 3 equal tranches (E1/E2/E3). Missing levels are not
+            # generated and their budget stays unallocated (no redistribution).
+            per_level_alloc = allocated / 3.0
             threshold = tranche_completion_threshold(per_level_alloc, ltp)
 
-            # Sort entries by level number ascending (E1, E2, E3)
+            # Deployable tranches are only levels with valid configured prices, in E1->E2->E3 order.
             sorted_entries = sorted(valid_entries, key=lambda x: x[0])
 
-            # Find the next incomplete tranche
+            # Find the next incomplete deployable tranche.
             next_tranche_idx = None
-            for i in range(num_entries):
+            for i, (_level_no, _price) in enumerate(sorted_entries):
                 tranche_target = per_level_alloc * (i + 1)
                 remaining_gap = tranche_target - invested_amount
 
@@ -310,8 +310,8 @@ class MultiLevelCandidateEvaluator(BaseCandidateEvaluator):
                         cmp=ltp,
                         level_or_leg=level_label,
                         technical_details=(
-                            f"Invested ₹{invested_amount:.0f} is between tranche boundaries "
-                            f"(expected ₹{boundary_amount:.0f} ± ₹{threshold:.0f}). "
+                            f"Invested {invested_amount:.0f} is between tranche boundaries "
+                            f"(expected {boundary_amount:.0f} +/- {threshold:.0f}). "
                             "Dynamic Averaging manages this position for now."
                         ),
                     )
@@ -426,7 +426,8 @@ class MultiLevelCandidateEvaluator(BaseCandidateEvaluator):
                     additional_details={
                         "level_price": next_entry_price,
                         "tranche_number": next_tranche_idx + 1,
-                        "total_tranches": num_entries,
+                        "total_tranches": 3,
+                        "deployable_tranches": len(sorted_entries),
                         "per_level_allocation": round(per_level_alloc, 2),
                     },
                 )

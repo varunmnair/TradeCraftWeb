@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Query
 
 from api.dependencies import (
     JOB_GTT_APPLY,
@@ -66,13 +66,14 @@ def _placement_context(registry, session_id: str, current_user):
 @router.get("/{session_id}", response_model=GTTOrdersResponse)
 def list_gtt_orders(
     session_id: str,
+    side: str = Query(default="BUY", description="BUY, SELL or ALL"),
     service: GTTService = Depends(get_gtt_service),
     registry: SessionRegistry = Depends(get_session_registry),
     current_user: UserContext = Depends(get_current_user),
 ):
     try:
         registry.require_access(session_id, current_user)
-        return service.analyze_orders(session_id)
+        return service.analyze_orders(session_id, side=side)
     except ValueError as exc:
         raise ServiceError(
             str(exc), error_code="session_not_found", http_status=404

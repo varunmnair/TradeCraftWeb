@@ -14,9 +14,9 @@ class GTTService:
     def __init__(self, registry: SessionRegistry) -> None:
         self._registry = registry
 
-    def analyze_orders(self, session_id: str) -> Dict[str, Any]:
+    def analyze_orders(self, session_id: str, side: str = "BUY") -> Dict[str, Any]:
         manager = self._get_manager(session_id)
-        orders = manager.analyze_gtt_buy_orders()
+        orders = manager.analyze_gtt_orders(side=side)
         return {"orders": sanitize_for_json(orders)}
 
     def place_orders(
@@ -74,7 +74,7 @@ class GTTService:
             try:
                 ltp = order.get("LTP")
                 variance = order.get("Variance (%)")
-                
+
                 if not order.get("cmp_available", ltp is not None):
                     failed.append(
                         {
@@ -85,7 +85,7 @@ class GTTService:
                         }
                     )
                     continue
-                
+
                 if variance is None:
                     failed.append(
                         {

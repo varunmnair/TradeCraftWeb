@@ -250,49 +250,76 @@ class SessionRegistry:
             return context
 
     def _load_session_order_history(self, context: "SessionContext") -> None:
-        """Load order history from database into session cache."""
-        try:
-            from api.routes.holdings_v2 import (
-                _load_trades_by_user,
-                _load_trades_from_db,
-                _update_trades_session_id,
-            )
+        """Load persisted broker-account history into the session cache.
 
-            trades = _load_trades_from_db(context.session_id)
-            source = None
-            if not trades:
-                source = "user_fallback"
-                trades = _load_trades_by_user(
-                    context.user_record_id, context.broker_name
-                ) if context.user_record_id else []
-                if trades:
-                    _update_trades_session_id(
-                        context.user_record_id,
-                        context.broker_name,
-                        context.session_id,
-                    )
-            else:
-                source = "session_lookup"
+        The lookup never rewrites ``UserTrade.session_id``; the stable broker
+        account owns the history and a recreated session simply reads it.
+        """
+        try:
+            from core.services.trade_history_ingestion import load_trades_for_account
+            from db.database import SessionLocal
+
+            db = SessionLocal()
+            try:
+                trades = load_trades_for_account(
+                    db,
+                    user_id=context.user_record_id,
+                    broker=context.broker_name,
+                    broker_account_id=context.broker_user_id,
+                )
+            finally:
+                db.close()
 
             if trades:
                 from collections import Counter
+
                 side_counts = Counter(t.get("side", "unknown") for t in trades)
                 symbol_counts = Counter(t.get("symbol", "unknown") for t in trades)
                 logger.info(
                     f"[SESSION_TRADES] Loaded {len(trades)} trades: "
-                    f"source={source}, broker={context.broker_name}, "
+                    f"broker={context.broker_name}, account={context.broker_user_id}, "
                     f"session_id={context.session_id}, "
                     f"sides={dict(side_counts)}, "
                     f"symbols={dict(symbol_counts)}"
                 )
-                context.session_cache.set_order_history(trades, source=source)
+                context.session_cache.set_order_history(
+                    trades, source=trades[0].get("source") or "persisted"
+                )
             else:
                 logger.info(
                     f"[SESSION_TRADES] No trades found: session_id={context.session_id}, "
-                    f"user_id={context.user_record_id}, broker={context.broker_name}"
+                    f"user_id={context.user_record_id}, broker={context.broker_name}, "
+                    f"account={context.broker_user_id}"
                 )
         except Exception as e:
             logger.warning(f"Failed to load order history from DB: {e}")
+
+    def refresh_trade_history_for_account(
+        self,
+        *,
+        user_id: int,
+        broker: str,
+        broker_account_id: Optional[str],
+        skip_session_id: Optional[str] = None,
+    ) -> int:
+        """Refresh live session caches after ingestion for one broker account."""
+        with self._lock:
+            targets = [
+                context
+                for context in self._records.values()
+                if context.user_record_id == user_id
+                and context.broker_name == broker
+                and context.broker_user_id == broker_account_id
+                and context.session_id != skip_session_id
+            ]
+        refreshed = 0
+        for context in targets:
+            try:
+                self._load_session_order_history(context)
+                refreshed += 1
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("Failed to refresh trade history cache: %s", exc)
+        return refreshed
 
     def refresh_session(self, session_id: str) -> Optional[SessionContext]:
         context = self.get_session(session_id)
@@ -445,6 +472,10 @@ class SessionRegistry:
     def active_sessions(self) -> int:
         with self._lock:
             return len(self._records)
+
+    def active_session_ids(self) -> set[str]:
+        with self._lock:
+            return set(self._records.keys())
 
     def find_session_for_user(
         self, user_id: int, device_id: Optional[str] = None

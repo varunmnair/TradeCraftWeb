@@ -331,74 +331,17 @@ class TestRevisionLogic:
         assert item.new_price == 100.50
 
 
-class TestVersioning:
-    """Tests for entry strategy versioning."""
+class TestVersioningRetired:
+    """Historical strategy version APIs/schemas are retired."""
 
-    def test_version_creation_helper(self):
-        """Test that version creation helper works correctly."""
-        # Test the _create_version function logic
-        import json
-        levels = [
-            {"level_no": 1, "price": 100, "is_active": True},
-            {"level_no": 2, "price": 95, "is_active": True},
-        ]
-        snapshot = json.dumps(levels)
-        assert len(json.loads(snapshot)) == 2
-        assert json.loads(snapshot)[0]["level_no"] == 1
+    def test_version_schemas_removed(self):
+        """Version history/restore schemas are no longer part of the API surface."""
+        import api.schemas.entry_strategy as schemas
 
-    def test_version_list_returns_correct_structure(self):
-        """Test that version list response has correct structure."""
-        # This tests the VersionItem schema
-        from datetime import datetime
-
-        from api.schemas.entry_strategy import EntryLevelSchema, VersionItem
-        
-        version = VersionItem(
-            id=1,
-            version_no=1,
-            action="upload",
-            levels=[
-                EntryLevelSchema(level_no=1, price=100.0, is_active=True),
-                EntryLevelSchema(level_no=2, price=95.0, is_active=True),
-            ],
-            changes_summary="Initial upload",
-            created_at=datetime.now(),
-        )
-        assert version.version_no == 1
-        assert len(version.levels) == 2
-        assert version.action == "upload"
-
-    def test_upload_history_schema(self):
-        """Test upload history schema."""
-        from datetime import datetime
-
-        from api.schemas.entry_strategy import UploadHistoryItem, UploadHistoryResponse
-        
-        items = [
-            UploadHistoryItem(
-                id=1,
-                filename="test.csv",
-                symbols=["RELIANCE", "TCS"],
-                created_at=datetime.now(),
-            )
-        ]
-        response = UploadHistoryResponse(uploads=items)
-        assert len(response.uploads) == 1
-        assert response.uploads[0].filename == "test.csv"
-
-    def test_restore_version_schema(self):
-        """Test restore version response schema."""
-        from datetime import datetime
-
-        from api.schemas.entry_strategy import RestoreVersionResponse
-        
-        response = RestoreVersionResponse(
-            symbol="RELIANCE",
-            restored_to_version=2,
-            updated_at=datetime.now(),
-        )
-        assert response.symbol == "RELIANCE"
-        assert response.restored_to_version == 2
+        assert not hasattr(schemas, "VersionItem")
+        assert not hasattr(schemas, "VersionListResponse")
+        assert not hasattr(schemas, "RestoreVersionRequest")
+        assert not hasattr(schemas, "RestoreVersionResponse")
 
 
 class TestBulkRevisionSchemas:

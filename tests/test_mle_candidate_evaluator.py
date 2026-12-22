@@ -392,3 +392,163 @@ class TestTrancheCompletionThresholdHelper:
     def test_threshold_small_allocation(self):
         """per_level=5000, CMP=100 → threshold = max(400, 100) = 400."""
         assert tranche_completion_threshold(5000, 100) == 400
+
+
+# ---------------------------------------------------------------------------
+# 7. Fixed 3-tranche allocation (no redistribution to missing levels)
+# ---------------------------------------------------------------------------
+
+
+class TestFixedThreeTrancheAllocation:
+    def test_only_e1_provided_uses_one_third_allocation(self):
+        entry = _base_entry(Allocated=30000, entry1=100.0, entry2=None, entry3=None)
+        ctx = _make_context([entry], [], cmp_prices={"TEST": 100.0})
+
+        candidates, skipped = EVALUATOR.identify_candidates(ctx)
+        mle = [c for c in candidates if c.strategy_type == StrategyType.MULTI_LEVEL]
+
+        assert len(mle) == 1
+        c = mle[0]
+        assert c.signal == "E1"
+        assert c.additional_details["per_level_allocation"] == 10000.0
+        assert c.additional_details["total_tranches"] == 3
+        assert c.additional_details["deployable_tranches"] == 1
+        assert c.qty == int(10000.0 / c.order_price)
+        assert c.amount == round(c.qty * c.order_price, 2)
+        assert c.amount <= 10000.0 + 0.01
+        # Must NOT use full 30000 allocation
+        assert c.amount < 20000.0
+
+    def test_e1_and_e2_provided_no_redistribution(self):
+        entry = _base_entry(Allocated=30000, entry1=100.0, entry2=95.0, entry3=None)
+        ctx = _make_context([entry], [], cmp_prices={"TEST": 100.0})
+
+        candidates, _ = EVALUATOR.identify_candidates(ctx)
+        mle = [c for c in candidates if c.strategy_type == StrategyType.MULTI_LEVEL]
+
+        assert len(mle) == 1
+        c = mle[0]
+        assert c.signal == "E1"
+        assert c.additional_details["per_level_allocation"] == 10000.0
+        assert c.additional_details["deployable_tranches"] == 2
+        assert c.qty == int(10000.0 / c.order_price)
+        assert c.amount == round(c.qty * c.order_price, 2)
+        assert c.amount <= 10000.0 + 0.01
+        # Must NOT redistribute E3's missing tranche (would be 15000)
+        assert c.amount < 12000.0
+
+    def test_e1_and_e2_e2_fires_after_e1_filled_with_one_third_budget(self):
+        entry = _base_entry(Allocated=30000, entry1=100.0, entry2=95.0, entry3=None)
+        # E1 tranche filled: 100 shares * 100 avg = 10000
+        holding = _base_holding(qty=100, avg=100.0)
+        ctx = _make_context([entry], [holding], cmp_prices={"TEST": 95.0})
+
+        candidates, _ = EVALUATOR.identify_candidates(ctx)
+        mle = [c for c in candidates if c.strategy_type == StrategyType.MULTI_LEVEL]
+
+        assert len(mle) == 1
+        c = mle[0]
+        assert c.signal == "E2"
+        assert c.additional_details["per_level_allocation"] == 10000.0
+        assert c.additional_details["deployable_tranches"] == 2
+        assert c.qty == int(10000.0 / c.order_price)
+        assert c.amount == round(c.qty * c.order_price, 2)
+        assert c.amount <= 10000.0 + 0.01
+
+    def test_all_three_entries_each_get_one_third(self):
+        entry = _base_entry(Allocated=30000, entry1=100.0, entry2=95.0, entry3=90.0)
+        ctx = _make_context([entry], [], cmp_prices={"TEST": 100.0})
+
+        candidates, _ = EVALUATOR.identify_candidates(ctx)
+        mle = [c for c in candidates if c.strategy_type == StrategyType.MULTI_LEVEL]
+
+        assert len(mle) == 1
+        c = mle[0]
+        assert c.signal == "E1"
+        assert c.additional_details["per_level_allocation"] == 10000.0
+        assert c.additional_details["total_tranches"] == 3
+        assert c.additional_details["deployable_tranches"] == 3
+        assert c.qty == int(10000.0 / c.order_price)
+        assert c.amount == round(c.qty * c.order_price, 2)
+        assert c.amount <= 10000.0 + 0.01
+
+    def test_missing_e2_with_e3_present_uses_third_tranche_budget(self):
+        # E1 filled (10000). E2 missing => its 10000 stays unallocated. E3 should be
+        # offered at boundary 10000 for the 3rd tranche budget (10000), not redistributed.
+        entry = _base_entry(Allocated=30000, entry1=100.0, entry2=None, entry3=90.0)
+        holding = _base_holding(qty=100, avg=100.0)  # invested 10000 (E1 done)
+        ctx = _make_context([entry], [holding], cmp_prices={"TEST": 90.0})
+
+        candidates, skipped = EVALUATOR.identify_candidates(ctx)
+        mle = [c for c in candidates if c.strategy_type == StrategyType.MULTI_LEVEL]
+
+        assert len(mle) == 1
+        c = mle[0]
+        assert c.signal == "E3"
+        assert c.additional_details["per_level_allocation"] == 10000.0
+        assert c.additional_details["deployable_tranches"] == 2
+        assert c.qty == int(10000.0 / c.order_price)
+        assert c.amount == round(c.qty * c.order_price, 2)
+        assert c.amount <= 10000.0 + 0.01
+
+    def test_missing_e2_with_e3_present_does_not_fire_before_e1_boundary(self):
+        entry = _base_entry(Allocated=30000, entry1=100.0, entry2=None, entry3=90.0)
+        holding = _base_holding(qty=50, avg=100.0)  # invested 5000 (mid E1)
+        ctx = _make_context([entry], [holding], cmp_prices={"TEST": 90.0})
+
+        candidates, skipped = EVALUATOR.identify_candidates(ctx)
+        mle = [c for c in candidates if c.strategy_type == StrategyType.MULTI_LEVEL]
+        between = [s for s in skipped if s.reason_code == ReasonCode.HOLDING_BETWEEN_LEVELS]
+
+        assert len(mle) == 0
+        assert len(between) == 1
+
+    def test_allocation_not_divisible_by_three_does_not_exceed_tranche_budget(self):
+        entry = _base_entry(Allocated=10000, entry1=100.0, entry2=95.0, entry3=90.0)
+        ctx = _make_context([entry], [], cmp_prices={"TEST": 100.0})
+
+        candidates, _ = EVALUATOR.identify_candidates(ctx)
+        mle = [c for c in candidates if c.strategy_type == StrategyType.MULTI_LEVEL]
+
+        assert len(mle) == 1
+        c = mle[0]
+        # per_level = 3333.33...
+        assert c.additional_details["per_level_allocation"] == round(10000 / 3, 2)
+        assert c.qty == int((10000.0 / 3.0) / c.order_price)
+        assert c.amount == round(c.qty * c.order_price, 2)
+        assert c.amount <= (10000.0 / 3.0) + 0.01
+
+    def test_existing_holdings_and_orders_respected(self):
+        entry = _base_entry(Allocated=30000, entry1=100.0, entry2=95.0, entry3=90.0)
+        # Existing holding means E1 boundary is not satisfied; should not suggest E1 as fresh.
+        holding = _base_holding(qty=100, avg=100.0)  # E1 filled
+        ctx = _make_context([entry], [holding], cmp_prices={"TEST": 100.0})
+
+        candidates, _ = EVALUATOR.identify_candidates(ctx)
+        mle = [c for c in candidates if c.strategy_type == StrategyType.MULTI_LEVEL]
+
+        assert len(mle) == 1
+        assert mle[0].signal == "E2"  # next tranche, not E1 again
+
+    def test_duplicate_gtt_order_still_skipped(self):
+        entry = _base_entry(Allocated=30000, entry1=100.0, entry2=None, entry3=None)
+        ctx = _make_context([entry], [], cmp_prices={"TEST": 100.0}, existing_gtt={"TEST"})
+
+        candidates, skipped = EVALUATOR.identify_candidates(ctx)
+        mle = [c for c in candidates if c.strategy_type == StrategyType.MULTI_LEVEL]
+        dup = [s for s in skipped if s.reason_code == ReasonCode.DUPLICATE_ORDER]
+
+        assert len(mle) == 0
+        assert len(dup) == 1
+
+    def test_no_allocation_exceeds_approved_limit_when_only_one_level(self):
+        entry = _base_entry(Allocated=30000, entry1=100.0, entry2=None, entry3=None)
+        ctx = _make_context([entry], [], cmp_prices={"TEST": 100.0})
+
+        candidates, _ = EVALUATOR.identify_candidates(ctx)
+        mle = [c for c in candidates if c.strategy_type == StrategyType.MULTI_LEVEL]
+
+        assert len(mle) == 1
+        c = mle[0]
+        assert c.amount <= 10000.0  # 1/3 of approved allocation
+        assert c.qty * c.order_price <= 10000.0

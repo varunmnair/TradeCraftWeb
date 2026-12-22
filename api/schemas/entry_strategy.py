@@ -39,12 +39,20 @@ class EntryStrategySummarySchema(BaseModel):
     review_status: str | None = None
     last_evaluated_at: datetime | None = None
     last_entry_revision_at: datetime | None = None
+    opportunity_state: str = "ACTIVE"
+    activated_at: datetime | None = None
+    banked_at: datetime | None = None
+    last_reviewed_at: datetime | None = None
+    state_changed_at: datetime | None = None
+    state_reason: str | None = None
     da_eligible: bool | None = None
     da_status: str | None = None
     da_confidence_score: int | None = None
     da_last_evaluated_at: datetime | None = None
     is_holding: bool = False
     holding_entry_level: str | None = None
+    review_due: bool = False
+    review_age_days: int | None = None
 
 
 class EntryStrategyFullSchema(BaseModel):
@@ -68,6 +76,12 @@ class EntryStrategyFullSchema(BaseModel):
     review_status: str | None = None
     last_evaluated_at: datetime | None = None
     last_entry_revision_at: datetime | None = None
+    opportunity_state: str = "ACTIVE"
+    activated_at: datetime | None = None
+    banked_at: datetime | None = None
+    last_reviewed_at: datetime | None = None
+    state_changed_at: datetime | None = None
+    state_reason: str | None = None
     da_eligible: bool | None = None
     da_status: str | None = None
     da_last_evaluated_at: datetime | None = None
@@ -185,27 +199,54 @@ class UploadHistoryResponse(BaseModel):
     uploads: list[UploadHistoryItem]
 
 
-class VersionItem(BaseModel):
-    id: int
-    version_no: int
-    action: str
-    levels: list[EntryLevelSchema]
-    changes_summary: str | None = None
-    created_at: datetime
+class LifecycleTransitionRequest(BaseModel):
+    reason: str | None = None
 
 
-class VersionListResponse(BaseModel):
-    versions: list[VersionItem]
+class ActivateStrategyRequest(BaseModel):
+    trading_type: str = Field(..., description="Selected trading type: SWING, LONG, or DAY")
+    approve_entry_levels: bool = Field(
+        ..., description="Explicit confirmation that current entry levels are approved"
+    )
+    reason: str | None = None
+    review_notes: str | None = None
 
 
-class RestoreVersionRequest(BaseModel):
-    version_id: int
+class ReviewOpportunityRequest(BaseModel):
+    notes: str | None = None
 
 
-class RestoreVersionResponse(BaseModel):
+class LifecycleTransitionResult(BaseModel):
     symbol: str
-    restored_to_version: int
-    updated_at: datetime
+    success: bool
+    previous_state: str | None = None
+    new_state: str | None = None
+    reason_code: str | None = None
+    message: str | None = None
+    details: dict[str, Any] | None = None
+
+
+class BulkLifecycleRequest(BaseModel):
+    symbols: list[str] = Field(default_factory=list)
+    reason: str | None = None
+
+
+class BulkActivateItem(BaseModel):
+    symbol: str
+    trading_type: str
+    approve_entry_levels: bool = False
+    reason: str | None = None
+    review_notes: str | None = None
+
+
+class BulkActivateRequest(BaseModel):
+    items: list[BulkActivateItem] = Field(default_factory=list)
+
+
+class BulkLifecycleResponse(BaseModel):
+    results: list[LifecycleTransitionResult]
+    total_success: int
+    total_failed: int
 
 
 class EntryStrategyCSVRow(BaseModel):

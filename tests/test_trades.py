@@ -150,7 +150,7 @@ class TestTradesService:
             user_id=1,
             broker="upstox",
             symbol="RELIANCE",
-            trade_date="2025-03-19",
+            trade_date=(date.today() - timedelta(days=10)).strftime("%Y-%m-%d"),
             side="BUY",
             quantity=10,
             price=2500.0,
@@ -169,6 +169,44 @@ class TestTradesService:
         assert readiness["trades_ready"] is True
         assert readiness["market_data_ready"] is False
         assert readiness["blocking_reason"] == "MARKET_DATA_MISSING"
+
+    def test_readiness_scopes_trades_to_broker_account(self, db_session):
+        repo = TradesRepository(db_session)
+        from core.services.market_data_repository import MarketDataRepository
+        market_repo = MarketDataRepository(db_session)
+
+        db_session.add(UserTrade(
+            user_id=1,
+            broker="upstox",
+            broker_account_id="ACC2",
+            symbol="RELIANCE",
+            trade_date=(date.today() - timedelta(days=10)).strftime("%Y-%m-%d"),
+            side="BUY",
+            quantity=10,
+            price=2500.0,
+            trade_id="T001",
+            source="upstox_api",
+        ))
+        db_session.commit()
+
+        service = TradesService(repo, market_repo)
+
+        other_account = service.get_readiness(
+            user_id=1,
+            broker="upstox",
+            holdings_symbols=["RELIANCE"],
+            broker_account_id="ACC1",
+        )
+        assert other_account["trades_ready"] is False
+        assert other_account["blocking_reason"] == "TRADES_SYNC_REQUIRED"
+
+        matching_account = service.get_readiness(
+            user_id=1,
+            broker="upstox",
+            holdings_symbols=["RELIANCE"],
+            broker_account_id="ACC2",
+        )
+        assert matching_account["trades_ready"] is True
 
     def test_readiness_zerodha_requires_upload(self, db_session):
         repo = TradesRepository(db_session)

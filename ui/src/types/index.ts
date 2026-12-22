@@ -593,25 +593,6 @@ export interface UploadHistoryResponse {
   uploads: UploadHistoryItem[];
 }
 
-export interface VersionItem {
-  id: number;
-  version_no: number;
-  action: string;
-  levels: EntryLevelType[];
-  changes_summary: string | null;
-  created_at: string;
-}
-
-export interface VersionListResponse {
-  versions: VersionItem[];
-}
-
-export interface RestoreVersionResponse {
-  symbol: string;
-  restored_to_version: number;
-  updated_at: string;
-}
-
 export interface LifecycleTransitionResult {
   symbol: string;
   success: boolean;

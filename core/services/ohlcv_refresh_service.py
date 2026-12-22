@@ -338,58 +338,37 @@ class OhlcvRefreshService:
                 if not candles_raw:
                     return {"success": False, "error": "No candles in response"}
 
-                existing_dates: set = set(
-                    d[0]
-                    for d in db.query(OhlcvDaily.trade_date)
-                    .filter(
-                        OhlcvDaily.symbol == symbol,
-                        OhlcvDaily.trade_date >= from_date,
-                        OhlcvDaily.trade_date <= to_date,
-                    )
-                    .all()
-                )
+                from db.persistence import upsert_records
 
-                upserted = 0
+                rows = []
                 for c in candles_raw:
-                    if len(c) >= 5:
-                        trade_date_str = str(c[0])[:10]
-                        try:
-                            trade_date = date.fromisoformat(trade_date_str)
-                        except ValueError:
-                            continue
+                    if len(c) < 5:
+                        continue
+                    trade_date_str = str(c[0])[:10]
+                    try:
+                        trade_date = date.fromisoformat(trade_date_str)
+                    except ValueError:
+                        continue
 
-                        if trade_date in existing_dates:
-                            existing = (
-                                db.query(OhlcvDaily)
-                                .filter(
-                                    and_(
-                                        OhlcvDaily.symbol == symbol,
-                                        OhlcvDaily.trade_date == trade_date,
-                                    )
-                                )
-                                .first()
-                            )
-                            if existing:
-                                existing.open = float(c[1]) if c[1] else None
-                                existing.high = float(c[2]) if c[2] else None
-                                existing.low = float(c[3]) if c[3] else None
-                                existing.close = float(c[4]) if c[4] else None
-                                existing.volume = int(c[5]) if len(c) > 5 and c[5] is not None else None
-                        else:
-                            db.add(
-                                OhlcvDaily(
-                                    symbol=symbol,
-                                    trade_date=trade_date,
-                                    open=float(c[1]) if c[1] else None,
-                                    high=float(c[2]) if c[2] else None,
-                                    low=float(c[3]) if c[3] else None,
-                                    close=float(c[4]) if c[4] else None,
-                                    volume=int(c[5]) if len(c) > 5 and c[5] is not None else None,
-                                )
-                            )
-                            existing_dates.add(trade_date)
-                        upserted += 1
+                    rows.append(
+                        {
+                            "symbol": symbol,
+                            "trade_date": trade_date,
+                            "open": float(c[1]) if c[1] else None,
+                            "high": float(c[2]) if c[2] else None,
+                            "low": float(c[3]) if c[3] else None,
+                            "close": float(c[4]) if c[4] else None,
+                            "volume": int(c[5]) if len(c) > 5 and c[5] is not None else None,
+                        }
+                    )
 
+                upserted = upsert_records(
+                    db,
+                    OhlcvDaily,
+                    rows,
+                    key_columns=("symbol", "trade_date"),
+                    update_columns=("open", "high", "low", "close", "volume"),
+                )
                 db.commit()
                 return {"success": True, "upserted": upserted, "deleted": 0}
 
